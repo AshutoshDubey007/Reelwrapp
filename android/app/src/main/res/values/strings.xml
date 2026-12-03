@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ReelWrapped</string>
+    <string name="accessibility_service_label">ReelWrapped Reels Tracker</string>
+    <string name="accessibility_service_description">Detects Instagram Reels transitions and visible Reel metadata (creator, caption, audio label) with your explicit consent. Never reads private messages, passwords, or other apps.</string>
+</resources>
