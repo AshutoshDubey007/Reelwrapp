@@ -20,6 +20,13 @@ data class AudioEraSummary(
     val namedAudioCount: Int
 )
 
+data class MetadataCoverageSummary(
+    val creatorCoveragePercent: Int,
+    val captionCoveragePercent: Int,
+    val audioCoveragePercent: Int,
+    val genreCoveragePercent: Int
+)
+
 data class WrappedRecapSummary(
     val totalTransitions: Int,
     val uniqueMetadataRecords: Int,
@@ -30,13 +37,14 @@ data class WrappedRecapSummary(
     val reelPersonality: String,
     val scrollDna: ScrollDnaSummary,
     val audioEra: AudioEraSummary,
+    val coverage: MetadataCoverageSummary,
     val algorithmEvolutionNote: String,
     val trackedDateRange: String
 )
 
 /**
  * Computes Scroll DNA, Reel Personality, Algorithm Evolution, Audio Era,
- * and Monthly/Annual Wrapped summaries strictly from real tracked local data.
+ * Metadata Coverage, and Monthly/Annual Wrapped summaries strictly from real tracked local data.
  */
 object WrappedAnalyticsEngine {
 
@@ -64,6 +72,13 @@ object WrappedAnalyticsEngine {
             .groupBy { it.primaryGenre }
             .mapValues { (_, list) -> list.sumOf { it.appearanceCount } }
         val topGenre = knownGenres.maxByOrNull { it.value }?.key
+
+        // Coverage metrics
+        val creatorCov = if (uniqueCount > 0) (reels.count { !it.creatorUsername.isNullOrBlank() } * 100) / uniqueCount else 0
+        val captionCov = if (uniqueCount > 0) (reels.count { !it.captionSnippet.isNullOrBlank() } * 100) / uniqueCount else 0
+        val audioCov = if (uniqueCount > 0) (reels.count { !it.audioLabel.isNullOrBlank() } * 100) / uniqueCount else 0
+        val genreCov = if (uniqueCount > 0) (reels.count { it.primaryGenre != "UNKNOWN" } * 100) / uniqueCount else 0
+        val coverage = MetadataCoverageSummary(creatorCov, captionCov, audioCov, genreCov)
 
         // Scroll DNA
         val hourCounts = mutableMapOf<Int, Int>()
@@ -108,7 +123,6 @@ object WrappedAnalyticsEngine {
             namedAudioCount = audioReels.size
         )
 
-        // Reel Personality (derived strictly from real signals, honest when insufficient)
         val personality = derivePersonality(
             totalTransitions = totalTransitions,
             topGenre = topGenre,
@@ -117,7 +131,6 @@ object WrappedAnalyticsEngine {
             uniqueCreators = reels.mapNotNull { it.creatorUsername }.distinct().size
         )
 
-        // Algorithm Evolution (earliest half vs latest half of tracked Reels)
         val evolutionNote = computeAlgorithmEvolution(reels)
 
         val sortedDates = dailyStats.map { it.dateIso }.sorted()
@@ -137,6 +150,7 @@ object WrappedAnalyticsEngine {
             reelPersonality = personality,
             scrollDna = scrollDna,
             audioEra = audioEra,
+            coverage = coverage,
             algorithmEvolutionNote = evolutionNote,
             trackedDateRange = dateRange
         )

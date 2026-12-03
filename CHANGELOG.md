@@ -1,5 +1,16 @@
 # Changelog — ReelWrapped
 
+## [0.5.0-phase2-intelligence] — 2026-12-03
+### Added
+- **Live Instagram `457.0.0.55.73` Calibration**: Observed real `clips_author_username` (with trailing `\u00A0`), `clips_caption_component`, UFI count labels, and `"Artist · Song"` audio button `contentDescription`s on physical device.
+- **Creator, Caption & Audio Extraction**: Updated `MetadataExtractor` and `ReelsSignatureConfig` to normalize NBSP, parse middle-dot audio labels, extract captions/hashtags/emojis/Hindi/Hinglish, and ignore UFI count noise.
+- **Delayed Enrichment & Stale Rejection**: `TrackingCoordinator` enriches pending Reel metadata on delayed `TYPE_WINDOW_CONTENT_CHANGED` events without double-counting, and rejects stale previous-Reel creators within 450ms of transition.
+- **Collision Protection & Coverage**: `MetadataFingerprintEngine` requires text/hashtag overlap (`jaccard >= 0.45`) before merging probable matches; `WrappedAnalyticsEngine` computes real Creator/Caption/Audio/Genre coverage percentages.
+- **Phase 2 Diagnostics**: `Debug` tab reports creator/caption/audio/genre extraction counts, unknown count, and rejected stale metadata events.
+
+### Verified
+- `.\gradlew.bat testDebugUnitTest assembleDebug --no-daemon`: `BUILD SUCCESSFUL` (5/5 unit tests passed; `app-debug.apk` 60,987,521 bytes installed and cold-launched on `adb-ZA222V2ZQX-ssYlVe._adb-tls-connect._tcp`).
+
 ## [0.4.0-tracking-fix] — 2026-12-03
 ### Fixed
 - **Deep Accessibility Tree & Event Forwarding**: Increased `ReelsAccessibilityService` traversal from depth 10 to depth 26 (`MAX_NODES = 280`) and forwarded `fromIndex`, `toIndex`, and `scrollY` from `AccessibilityEvent`.

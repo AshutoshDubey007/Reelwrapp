@@ -487,6 +487,12 @@ private fun WrappedScreen(viewModel: MainViewModel) {
                 Spacer(Modifier.height(4.dp))
                 Text("Top Audio: ${recap.audioEra.topAudioLabel ?: "No audio metadata yet"}", color = TextPrimary, fontSize = 13.sp)
                 Text("Evolution: ${recap.algorithmEvolutionNote}", color = TextMuted, fontSize = 12.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Coverage: Creator ${recap.coverage.creatorCoveragePercent}% · Caption ${recap.coverage.captionCoveragePercent}% · Audio ${recap.coverage.audioCoveragePercent}% · Genre ${recap.coverage.genreCoveragePercent}%",
+                    color = ElectricPurple,
+                    fontSize = 11.sp
+                )
             }
         }
 
@@ -544,7 +550,8 @@ private fun DebugDiagnosticsScreen(viewModel: MainViewModel) {
                 StatusRow("Instagram Foreground", diag.instagramInForeground.toString(), diag.instagramInForeground)
                 StatusRow("Reels Interface Detected", diag.reelsInterfaceDetected.toString(), diag.reelsInterfaceDetected)
                 StatusRow("Overlay Status", diag.overlayAttachmentStatus, diag.overlayAttachmentStatus.startsWith("ATTACHED"))
-                Text("Relevant Events: ${diag.relevantEventsCount} | Transitions: ${diag.detectedTransitionsCount} | Rejected Dups: ${diag.rejectedDuplicatesCount}", fontSize = 12.sp, color = ElectricPurple)
+                Text("Relevant Events: ${diag.relevantEventsCount} | Transitions: ${diag.detectedTransitionsCount} | Rejected Dups: ${diag.rejectedDuplicatesCount} | Stale: ${diag.rejectedStaleMetadataCount}", fontSize = 12.sp, color = ElectricPurple)
+                Text("Extracted: Creator=${diag.creatorSuccessCount}, Caption=${diag.captionSuccessCount}, Audio=${diag.audioSuccessCount}, Genre=${diag.classifiedSuccessCount}, Unknown=${diag.unknownMetadataCount}", fontSize = 12.sp, color = TextPrimary)
                 Text("DB Records: ${diag.databaseRecordCount} | Recent Types: ${diag.recentEventTypes.joinToString()}", fontSize = 12.sp, color = TextMuted)
                 Text("Metadata: ${diag.lastMetadataSummary}", fontSize = 12.sp, color = TextPrimary)
                 Text("Confidence: ${(diag.lastDetectionConfidence * 100).toInt()}% | Last Event: ${diag.lastSuccessfulEventSummary} (${diag.lastSuccessfulEventAtMs})", fontSize = 12.sp, color = MagentaAccent)

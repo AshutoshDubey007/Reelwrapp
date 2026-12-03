@@ -8,23 +8,39 @@ import org.junit.Test
 class MetadataExtractorTest {
 
     @Test
-    fun `extracts creator, caption, hashtags, original audio, language, and exposed reel link`() {
+    fun `extracts real Instagram 457x creator with NBSP, middle-dot audio, and ignores UFI counts`() {
         val tree = AccessibilityNodeSnapshot(
             children = listOf(
-                AccessibilityNodeSnapshot(text = "@tech_creator"),
-                AccessibilityNodeSnapshot(text = "Aaj humne naya Android AI app banaya hai bhai #android #ai #kotlin"),
-                AccessibilityNodeSnapshot(contentDescription = "Original audio by tech_creator"),
-                AccessibilityNodeSnapshot(text = "https://www.instagram.com/reel/CxYz123AbCd/"),
-                AccessibilityNodeSnapshot(contentDescription = "Like")
+                AccessibilityNodeSnapshot(
+                    viewIdResourceName = "com.instagram.android:id/clips_author_username",
+                    text = "whereissaumyaa\u00A0\u00A0",
+                    contentDescription = "whereissaumyaa\u00A0\u00A0"
+                ),
+                AccessibilityNodeSnapshot(
+                    contentDescription = "Goldie Sohel, Asees Kaur · Nazar Lagi (Unplugged)"
+                ),
+                AccessibilityNodeSnapshot(
+                    viewIdResourceName = "com.instagram.android:id/like_count",
+                    text = "Like number is 11712. View likes"
+                ),
+                AccessibilityNodeSnapshot(
+                    viewIdResourceName = "com.instagram.android:id/clips_caption_component",
+                    children = listOf(
+                        AccessibilityNodeSnapshot(text = "Aaj humne naya Android AI app banaya #android #ai #kotlin"),
+                        AccessibilityNodeSnapshot(contentDescription = "See more")
+                    )
+                ),
+                AccessibilityNodeSnapshot(text = "https://www.instagram.com/reel/CxYz123AbCd/")
             )
         )
 
         val meta = MetadataExtractor.extract(tree)
-        assertThat(meta.creatorUsername).isEqualTo("tech_creator")
+        assertThat(meta.creatorUsername).isEqualTo("whereissaumyaa")
+        assertThat(meta.audioArtist).isEqualTo("Goldie Sohel, Asees Kaur")
+        assertThat(meta.audioTitle).isEqualTo("Nazar Lagi (Unplugged)")
         assertThat(meta.caption).contains("Android AI app")
+        assertThat(meta.caption).doesNotContain("Like number")
         assertThat(meta.hashtags).containsExactly("#android", "#ai", "#kotlin")
-        assertThat(meta.isOriginalAudio).isTrue()
-        assertThat(meta.audioArtist).isEqualTo("tech_creator")
         assertThat(meta.officialReelId).isEqualTo("CxYz123AbCd")
         assertThat(meta.detectedLanguage).isEqualTo("HINGLISH")
     }

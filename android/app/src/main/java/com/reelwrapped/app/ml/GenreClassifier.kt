@@ -140,7 +140,7 @@ object GenreClassifier {
                 if (pattern.containsMatchIn(descTokens)) weightedHits += 0.8f
                 if (pattern.containsMatchIn(audioTokens)) weightedHits += 0.6f
             }
-            if (weightedHits > 0f) {
+            if (weightedHits >= 1.2f) {
                 val confidence = (weightedHits / 3.0f).coerceIn(0.15f, 0.96f)
                 if (confidence >= MIN_CONFIDENCE_THRESHOLD) {
                     scores.add(GenrePrediction(category, confidence))

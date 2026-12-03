@@ -9,13 +9,10 @@ import java.security.MessageDigest
 
 /**
  * Metadata-based Reel fingerprinting and similarity matching engine.
- * Operates strictly on extracted accessibility metadata (no screen/audio capture).
  *
- * Clearly distinguishes:
- * - EXACT_REEL_ID_MATCH: only when an official Reel ID is legitimately exposed.
- * - PROBABLE_METADATA_MATCH: high similarity across creator, audio, caption & hashtags.
- * - NEWLY_DETECTED: sufficient metadata with no close prior match.
- * - UNIDENTIFIED: insufficient metadata to fingerprint reliably.
+ * Collision rule: Never treats two different videos from the same creator using
+ * the same song as identical unless caption/hashtag/description tokens also match
+ * (or an exact official Reel ID is legitimately exposed).
  */
 object MetadataFingerprintEngine {
 
@@ -71,7 +68,6 @@ object MetadataFingerprintEngine {
         metadata: ReelMetadataSnapshot,
         history: List<RecognizedReelEntity>
     ): MetadataMatchResult {
-        // 1. Exact official Reel ID match (only if legitimately exposed)
         if (!metadata.officialReelId.isNullOrBlank()) {
             val exact = history.firstOrNull { it.officialReelId == metadata.officialReelId }
             if (exact != null) {
@@ -97,13 +93,31 @@ object MetadataFingerprintEngine {
         var bestSim = 0f
 
         for (existing in history) {
-            var score = 0f
-            var weightSum = 0f
+            val existingTokens = buildSet {
+                existing.captionSnippet?.let { addAll(tokenize(it)) }
+                existing.hashtagsCsv.split(",").filter { it.isNotBlank() }.forEach { add(it.lowercase()) }
+            }.filter { it.length >= 3 && it !in stopWords }.toSet()
+
+            // Require actual text/hashtag token overlap so two different videos from the same
+            // creator + same song are never falsely merged as the same Reel.
+            if (candidate.tokenSet.size < 2 || existingTokens.size < 2) {
+                continue
+            }
+
+            val intersection = candidate.tokenSet.intersect(existingTokens).size
+            val union = candidate.tokenSet.union(existingTokens).size
+            val jaccard = if (union > 0) intersection.toFloat() / union else 0f
+            if (intersection < 2 || jaccard < 0.45f) {
+                continue
+            }
+
+            var score = 0.45f * jaccard
+            var weightSum = 0.45f
 
             if (candidate.normalizedCreator != null && !existing.creatorUsername.isNullOrBlank()) {
-                weightSum += 0.35f
+                weightSum += 0.30f
                 if (candidate.normalizedCreator.equals(existing.creatorUsername, ignoreCase = true)) {
-                    score += 0.35f
+                    score += 0.30f
                 }
             }
 
@@ -118,20 +132,7 @@ object MetadataFingerprintEngine {
                 }
             }
 
-            val existingTokens = buildSet {
-                existing.captionSnippet?.let { addAll(tokenize(it)) }
-                existing.hashtagsCsv.split(",").filter { it.isNotBlank() }.forEach { add(it.lowercase()) }
-            }.filter { it.length >= 3 && it !in stopWords }.toSet()
-
-            if (candidate.tokenSet.isNotEmpty() && existingTokens.isNotEmpty()) {
-                weightSum += 0.40f
-                val intersection = candidate.tokenSet.intersect(existingTokens).size
-                val union = candidate.tokenSet.union(existingTokens).size
-                val jaccard = if (union > 0) intersection.toFloat() / union else 0f
-                score += 0.40f * jaccard
-            }
-
-            val normalizedSim = if (weightSum > 0f) (score / weightSum).coerceIn(0f, 1f) else 0f
+            val normalizedSim = (score / weightSum).coerceIn(0f, 1f)
             if (normalizedSim > bestSim) {
                 bestSim = normalizedSim
                 bestId = existing.id

@@ -51,6 +51,12 @@ data class DebugDiagnosticsState(
     val recentEventTypes: List<Int> = emptyList(),
     val detectedTransitionsCount: Int = 0,
     val rejectedDuplicatesCount: Int = 0,
+    val creatorSuccessCount: Int = 0,
+    val captionSuccessCount: Int = 0,
+    val audioSuccessCount: Int = 0,
+    val classifiedSuccessCount: Int = 0,
+    val unknownMetadataCount: Int = 0,
+    val rejectedStaleMetadataCount: Int = 0,
     val overlayAttachmentStatus: String = "DETACHED",
     val databaseRecordCount: Int = 0,
     val lastMetadataSummary: String = "None",
@@ -106,6 +112,8 @@ class TrackingCoordinator @Inject constructor(
     private var activeSessionStartedAtMs: Long = 0L
     private var activeSessionReelCount: Int = 0
     private var activeReelStartedAtMs: Long = 0L
+    private var activeReelTransitionAtMs: Long = 0L
+    private var previousReelCreator: String? = null
     private var pendingMetadata: ReelMetadataSnapshot = ReelMetadataSnapshot()
 
     init {
@@ -377,10 +385,27 @@ class TrackingCoordinator @Inject constructor(
 
             if (result.isNewReelTransition) {
                 if (activeReelStartedAtMs > 0L) {
+                    previousReelCreator = pendingMetadata.creatorUsername
                     finalizePendingReel(result.previousReelDurationMs, signal.timestampMs)
                 }
                 activeReelStartedAtMs = signal.timestampMs
-                pendingMetadata = extracted ?: ReelMetadataSnapshot()
+                activeReelTransitionAtMs = signal.timestampMs
+
+                // Reject stale creator if Instagram hasn't updated clips_author_username yet (< 450ms)
+                val cleanExtracted = extracted?.let { ext ->
+                    if (ext.creatorUsername != null &&
+                        ext.creatorUsername == previousReelCreator &&
+                        (signal.timestampMs - activeReelTransitionAtMs) < 450L
+                    ) {
+                        _liveStatus.value = _liveStatus.value.copy(
+                            diagnostics = _liveStatus.value.diagnostics.copy(
+                                rejectedStaleMetadataCount = _liveStatus.value.diagnostics.rejectedStaleMetadataCount + 1
+                            )
+                        )
+                        ext.copy(creatorUsername = null)
+                    } else ext
+                }
+                pendingMetadata = cleanExtracted ?: ReelMetadataSnapshot()
                 activeSessionReelCount++
 
                 val today = LocalDate.now().toString()
@@ -390,7 +415,7 @@ class TrackingCoordinator @Inject constructor(
                 )
                 dailyStatDao.upsert(updatedDaily)
 
-                val summary = "Reel #${updatedDaily.totalTransitions} · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Creator unavailable"}"
+                val summary = "Reel #${updatedDaily.totalTransitions} · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Loading..."}"
                 _liveStatus.value = _liveStatus.value.copy(
                     todayReelsCount = updatedDaily.totalTransitions,
                     currentSessionReelsCount = activeSessionReelCount,
@@ -402,7 +427,26 @@ class TrackingCoordinator @Inject constructor(
                     )
                 )
             } else if (extracted != null && result.state == TrackingState.REELS_ACTIVE) {
-                pendingMetadata = mergeMetadata(pendingMetadata, extracted)
+                // Delayed metadata enrichment for current Reel (never increments counter)
+                val withinStaleWindow = (signal.timestampMs - activeReelTransitionAtMs) < 450L
+                val safeExtracted = if (withinStaleWindow &&
+                    extracted.creatorUsername != null &&
+                    extracted.creatorUsername == previousReelCreator
+                ) {
+                    _liveStatus.value = _liveStatus.value.copy(
+                        diagnostics = _liveStatus.value.diagnostics.copy(
+                            rejectedStaleMetadataCount = _liveStatus.value.diagnostics.rejectedStaleMetadataCount + 1
+                        )
+                    )
+                    extracted.copy(creatorUsername = null)
+                } else extracted
+                pendingMetadata = mergeMetadata(pendingMetadata, safeExtracted)
+                _liveStatus.value = _liveStatus.value.copy(
+                    lastDetectedSummary = "Reel #${_liveStatus.value.todayReelsCount} · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Creator unknown"}",
+                    diagnostics = _liveStatus.value.diagnostics.copy(
+                        lastMetadataSummary = "creator=${pendingMetadata.creatorUsername ?: "-"}, audio=${pendingMetadata.audioTitle ?: "-"}, tags=${pendingMetadata.hashtags.size}"
+                    )
+                )
             }
 
             if (result.sessionEnded) {
@@ -458,9 +502,19 @@ class TrackingCoordinator @Inject constructor(
         val secondaryGenres = genres.drop(1).joinToString(",") { it.category.name }
         val topConfidence = genres.firstOrNull()?.confidence ?: 0f
 
+        val curDiag = _liveStatus.value.diagnostics
+        val hasCreator = !pendingMetadata.creatorUsername.isNullOrBlank()
+        val hasCaption = !pendingMetadata.caption.isNullOrBlank()
+        val hasAudio = !pendingMetadata.audioTitle.isNullOrBlank()
+        val hasGenre = primaryGenre != "UNKNOWN"
         _liveStatus.value = _liveStatus.value.copy(
-            diagnostics = _liveStatus.value.diagnostics.copy(
-                lastDetectionConfidence = topConfidence
+            diagnostics = curDiag.copy(
+                lastDetectionConfidence = topConfidence,
+                creatorSuccessCount = curDiag.creatorSuccessCount + if (hasCreator) 1 else 0,
+                captionSuccessCount = curDiag.captionSuccessCount + if (hasCaption) 1 else 0,
+                audioSuccessCount = curDiag.audioSuccessCount + if (hasAudio) 1 else 0,
+                classifiedSuccessCount = curDiag.classifiedSuccessCount + if (hasGenre) 1 else 0,
+                unknownMetadataCount = curDiag.unknownMetadataCount + if (!hasCreator && !hasCaption && !hasAudio) 1 else 0
             )
         )
 

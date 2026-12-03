@@ -10,7 +10,7 @@ import org.junit.Test
 class MetadataFingerprintEngineTest {
 
     @Test
-    fun `distinguishes exact Reel ID match, probable metadata match, and unidentified`() {
+    fun `distinguishes exact Reel ID, probable metadata match, collision avoidance, and unidentified`() {
         val history = listOf(
             RecognizedReelEntity(
                 id = 10L,
@@ -25,7 +25,7 @@ class MetadataFingerprintEngineTest {
             )
         )
 
-        // Exact official Reel ID match
+        // 1. Exact official Reel ID match
         val exactMeta = ReelMetadataSnapshot(
             officialReelId = "REEL_ABC_123",
             creatorUsername = "creator_a"
@@ -38,7 +38,7 @@ class MetadataFingerprintEngineTest {
         assertThat(exactMatch.classification).isEqualTo(MatchClassification.EXACT_REEL_ID_MATCH)
         assertThat(exactMatch.matchedReelId).isEqualTo(10L)
 
-        // Probable metadata match (no official ID)
+        // 2. Probable metadata match (high caption/hashtag + creator + audio overlap)
         val probableMeta = ReelMetadataSnapshot(
             creatorUsername = "creator_a",
             caption = "Morning coffee and coding session in Kotlin!",
@@ -54,7 +54,23 @@ class MetadataFingerprintEngineTest {
         assertThat(probableMatch.classification).isEqualTo(MatchClassification.PROBABLE_METADATA_MATCH)
         assertThat(probableMatch.matchedReelId).isEqualTo(10L)
 
-        // Insufficient metadata -> UNIDENTIFIED
+        // 3. Collision avoidance: same creator + same audio, but DIFFERENT caption must NOT merge
+        val differentVideoSameCreatorSong = ReelMetadataSnapshot(
+            creatorUsername = "creator_a",
+            caption = "Evening gym leg day workout routine",
+            hashtags = listOf("#fitness", "#gym"),
+            audioTitle = "Lo-Fi Beats",
+            audioArtist = "Chillhop"
+        )
+        val nonCollision = MetadataFingerprintEngine.matchAgainstHistory(
+            MetadataFingerprintEngine.buildFingerprint(differentVideoSameCreatorSong),
+            differentVideoSameCreatorSong,
+            history
+        )
+        assertThat(nonCollision.classification).isEqualTo(MatchClassification.NEWLY_DETECTED)
+        assertThat(nonCollision.matchedReelId).isNull()
+
+        // 4. Insufficient metadata -> UNIDENTIFIED
         val emptyMeta = ReelMetadataSnapshot()
         val unidentified = MetadataFingerprintEngine.matchAgainstHistory(
             MetadataFingerprintEngine.buildFingerprint(emptyMeta),
