@@ -35,5 +35,11 @@ class GenreClassifierTest {
         val unknownResult = GenreClassifier.classify(emptyMeta)
         assertThat(unknownResult.first().category).isEqualTo(GenreCategory.UNKNOWN)
         assertThat(unknownResult.first().confidence).isEqualTo(0f)
+
+        val eduMeta = ReelMetadataSnapshot(caption = "Hello Pune! We're bringing global education closer")
+        assertThat(GenreClassifier.classify(eduMeta).first().category).isEqualTo(GenreCategory.EDUCATION)
+
+        val prankMeta = ReelMetadataSnapshot(caption = "Prank Call Went Wrong? 😭")
+        assertThat(GenreClassifier.classify(prankMeta).first().category).isEqualTo(GenreCategory.COMEDY)
     }
 }

@@ -56,7 +56,9 @@ object MetadataExtractor {
 
     fun extract(root: AccessibilityNodeSnapshot?): ReelMetadataSnapshot {
         if (root == null) return ReelMetadataSnapshot()
-        val nodes = root.flatten().toList()
+        val nodes = root.flatten().filter { it.isVisibleToUser }.toList().ifEmpty {
+            root.flatten().toList()
+        }
 
         var creator: String? = null
         var caption: String? = null

@@ -12,6 +12,7 @@ import com.reelwrapped.app.data.local.ConsentRecordEntity
 import com.reelwrapped.app.data.local.CounterSize
 import com.reelwrapped.app.data.local.DailyStatDao
 import com.reelwrapped.app.data.local.DailyStatEntity
+import com.reelwrapped.app.data.local.OverlayTheme
 import com.reelwrapped.app.data.local.RecognizedReelDao
 import com.reelwrapped.app.data.local.RecognizedReelEntity
 import com.reelwrapped.app.data.local.ReelAppearanceDao
@@ -28,6 +29,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,18 +49,24 @@ enum class TrackingServiceStatus {
 data class DebugDiagnosticsState(
     val instagramInForeground: Boolean = false,
     val reelsInterfaceDetected: Boolean = false,
-    val relevantEventsCount: Int = 0,
-    val recentEventTypes: List<Int> = emptyList(),
-    val detectedTransitionsCount: Int = 0,
+    val rawEventCount: Int = 0,
+    val candidateTransitionsCount: Int = 0,
+    val acceptedTransitionsCount: Int = 0,
     val rejectedDuplicatesCount: Int = 0,
+    val rejectedNonReelsCount: Int = 0,
+    val recentEventTypes: List<Int> = emptyList(),
     val creatorSuccessCount: Int = 0,
     val captionSuccessCount: Int = 0,
     val audioSuccessCount: Int = 0,
     val classifiedSuccessCount: Int = 0,
     val unknownMetadataCount: Int = 0,
     val rejectedStaleMetadataCount: Int = 0,
+    val overlayRequestedVisible: Boolean = false,
     val overlayAttachmentStatus: String = "DETACHED",
     val databaseRecordCount: Int = 0,
+    val activeServiceInstanceCount: Int = 0,
+    val lastDetectionToCounterLatencyMs: Long = 0L,
+    val lastRejectionReason: String = "None",
     val lastMetadataSummary: String = "None",
     val lastDetectionConfidence: Float = 0f,
     val lastSuccessfulEventSummary: String = "None",
@@ -75,16 +83,24 @@ data class LiveTrackingStatus(
     val trackingEnabled: Boolean = false,
     val isPaused: Boolean = false,
     val serviceStatus: TrackingServiceStatus = TrackingServiceStatus.STOPPED,
-    val trackingState: TrackingState = TrackingState.IDLE,
+    val detectedScreen: InstagramScreen = InstagramScreen.OUTSIDE_INSTAGRAM,
+    val screenConfidence: Float = 0f,
+    val trackingState: TrackingState = TrackingState.OUTSIDE_INSTAGRAM,
+    val testOverlayEnabled: Boolean = false,
     val todayReelsCount: Int = 0,
     val currentSessionReelsCount: Int = 0,
+    val currentSessionDurationMs: Long = 0L,
     val todayDurationMs: Long = 0L,
     val todayGapsCount: Int = 0,
     val counterMode: CounterMode = CounterMode.FLOATING_PILL,
     val counterSize: CounterSize = CounterSize.MEDIUM,
+    val overlayTheme: OverlayTheme = OverlayTheme.MIDNIGHT_PURPLE,
+    val milestonesEnabled: Boolean = true,
+    val overlayHapticsEnabled: Boolean = false,
     val pillX: Int = 36,
     val pillY: Int = 220,
     val pillMinimized: Boolean = false,
+    val pillOpacityPercent: Int = 92,
     val uiInspectorEnabled: Boolean = false,
     val latestUiDump: String = "Enable Accessibility UI Tree Inspector and open Instagram Reels to observe real node trees.",
     val lastDetectedSummary: String = "Waiting for Instagram Reels...",
@@ -104,10 +120,14 @@ class TrackingCoordinator @Inject constructor(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val stateMachine = ReelsStateMachine()
+    private val signalChannel = Channel<AccessibilitySignal>(Channel.UNLIMITED)
 
     private val _liveStatus = MutableStateFlow(LiveTrackingStatus())
     val liveStatus: StateFlow<LiveTrackingStatus> = _liveStatus.asStateFlow()
 
+    // Single authoritative in-memory state owned exclusively by the serialized processor
+    private var authoritativeTodayCount: Int = 0
+    private var authoritativeTodayDurationMs: Long = 0L
     private var activeSessionId: Long? = null
     private var activeSessionStartedAtMs: Long = 0L
     private var activeSessionReelCount: Int = 0
@@ -119,8 +139,52 @@ class TrackingCoordinator @Inject constructor(
     init {
         refreshSystemStatus()
         observePreferences()
-        observeTodayStats()
+        seedAuthoritativeCountsAndStartProcessor()
         observeDbRecordCount()
+    }
+
+    private fun seedAuthoritativeCountsAndStartProcessor() {
+        scope.launch {
+            reclassifyUnknownFromStoredMetadata()
+            val today = LocalDate.now().toString()
+            val stat = dailyStatDao.getByDate(today)
+            if (stat != null) {
+                authoritativeTodayCount = stat.totalTransitions
+                authoritativeTodayDurationMs = stat.totalDurationMs
+                _liveStatus.value = _liveStatus.value.copy(
+                    todayReelsCount = stat.totalTransitions,
+                    todayDurationMs = stat.totalDurationMs,
+                    todayGapsCount = stat.trackingGapsCount
+                )
+            }
+            for (signal in signalChannel) {
+                processSignalSequentially(signal)
+            }
+        }
+    }
+
+    private suspend fun reclassifyUnknownFromStoredMetadata() {
+        val recent = reelDao.getRecentReels()
+        for (reel in recent) {
+            if (reel.primaryGenre != "UNKNOWN") continue
+            val snap = ReelMetadataSnapshot(
+                creatorUsername = reel.creatorUsername,
+                caption = reel.captionSnippet,
+                hashtags = reel.hashtagsCsv.split(",").filter { it.isNotBlank() },
+                audioTitle = reel.audioLabel
+            )
+            val preds = GenreClassifier.classify(snap)
+            val top = preds.firstOrNull()
+            if (top != null && top.category.name != "UNKNOWN") {
+                reelDao.update(
+                    reel.copy(
+                        primaryGenre = top.category.name,
+                        secondaryGenresCsv = preds.drop(1).joinToString(",") { it.category.name },
+                        detectionConfidence = top.confidence
+                    )
+                )
+            }
+        }
     }
 
     private fun observeDbRecordCount() {
@@ -140,26 +204,15 @@ class TrackingCoordinator @Inject constructor(
                     trackingEnabled = prefs.trackingEnabled,
                     counterMode = prefs.counterMode,
                     counterSize = prefs.counterSize,
+                    overlayTheme = prefs.overlayTheme,
+                    milestonesEnabled = prefs.milestonesEnabled,
+                    overlayHapticsEnabled = prefs.overlayHapticsEnabled,
                     pillX = prefs.pillX,
                     pillY = prefs.pillY,
-                    pillMinimized = prefs.pillMinimized
+                    pillMinimized = prefs.pillMinimized,
+                    pillOpacityPercent = prefs.pillOpacityPercent
                 )
                 recomputeServiceStatus()
-            }
-        }
-    }
-
-    private fun observeTodayStats() {
-        scope.launch {
-            val today = LocalDate.now().toString()
-            dailyStatDao.observeByDate(today).collectLatest { stat ->
-                if (stat != null) {
-                    _liveStatus.value = _liveStatus.value.copy(
-                        todayReelsCount = stat.totalTransitions,
-                        todayDurationMs = stat.totalDurationMs,
-                        todayGapsCount = stat.trackingGapsCount
-                    )
-                }
             }
         }
     }
@@ -168,7 +221,7 @@ class TrackingCoordinator @Inject constructor(
         val igInstalled = try {
             context.packageManager.getPackageInfo("com.instagram.android", 0)
             true
-        } catch (_: PackageManager.NameNotFoundException) {
+        } catch (_: Throwable) {
             false
         }
 
@@ -226,7 +279,8 @@ class TrackingCoordinator @Inject constructor(
             _liveStatus.value = _liveStatus.value.copy(
                 trackingEnabled = false,
                 isPaused = false,
-                trackingState = TrackingState.IDLE,
+                trackingState = TrackingState.OUTSIDE_INSTAGRAM,
+                detectedScreen = InstagramScreen.OUTSIDE_INSTAGRAM,
                 currentSessionReelsCount = 0
             )
             recomputeServiceStatus()
@@ -249,7 +303,7 @@ class TrackingCoordinator @Inject constructor(
 
     fun onScreenLocked() {
         val now = System.currentTimeMillis()
-        if (_liveStatus.value.trackingState == TrackingState.REELS_ACTIVE) {
+        if (_liveStatus.value.trackingState == TrackingState.REEL_ACTIVE) {
             scope.launch {
                 val today = LocalDate.now().toString()
                 val existing = dailyStatDao.getByDate(today) ?: DailyStatEntity(dateIso = today)
@@ -260,9 +314,12 @@ class TrackingCoordinator @Inject constructor(
     }
 
     fun setAccessibilityConnected(connected: Boolean) {
+        val prevCount = _liveStatus.value.diagnostics.activeServiceInstanceCount
+        val nextCount = if (connected) (prevCount + 1).coerceAtMost(1) else 0
         _liveStatus.value = _liveStatus.value.copy(
             accessibilityConnected = connected,
-            accessibilityEnabledInSettings = connected || isAccessibilityServiceEnabledInSettings()
+            accessibilityEnabledInSettings = connected || isAccessibilityServiceEnabledInSettings(),
+            diagnostics = _liveStatus.value.diagnostics.copy(activeServiceInstanceCount = nextCount)
         )
         recomputeServiceStatus()
     }
@@ -283,9 +340,34 @@ class TrackingCoordinator @Inject constructor(
         scope.launch { preferences.setPillMinimized(!_liveStatus.value.pillMinimized) }
     }
 
-    fun setOverlayAttachmentStatus(status: String) {
+    fun setPillOpacity(percent: Int) {
+        scope.launch { preferences.setPillOpacity(percent) }
+    }
+
+    fun setOverlayTheme(theme: OverlayTheme) {
+        scope.launch { preferences.setOverlayTheme(theme) }
+    }
+
+    fun setMilestonesEnabled(enabled: Boolean) {
+        scope.launch { preferences.setMilestonesEnabled(enabled) }
+    }
+
+    fun setOverlayHapticsEnabled(enabled: Boolean) {
+        scope.launch { preferences.setOverlayHapticsEnabled(enabled) }
+    }
+
+    fun setOverlayAttachmentStatus(status: String, requestedVisible: Boolean = _liveStatus.value.diagnostics.overlayRequestedVisible) {
         _liveStatus.value = _liveStatus.value.copy(
-            diagnostics = _liveStatus.value.diagnostics.copy(overlayAttachmentStatus = status)
+            diagnostics = _liveStatus.value.diagnostics.copy(
+                overlayAttachmentStatus = status,
+                overlayRequestedVisible = requestedVisible
+            )
+        )
+    }
+
+    fun toggleTestOverlay() {
+        _liveStatus.value = _liveStatus.value.copy(
+            testOverlayEnabled = !_liveStatus.value.testOverlayEnabled
         )
     }
 
@@ -315,143 +397,173 @@ class TrackingCoordinator @Inject constructor(
         }
     }
 
+    /**
+     * Enqueues signal onto single-threaded Channel so transitions, Room writes,
+     * and counter increments are strictly serialized with zero race conditions.
+     */
     fun onAccessibilitySignal(signal: AccessibilitySignal) {
+        signalChannel.trySend(signal)
+    }
+
+    private suspend fun processSignalSequentially(signal: AccessibilitySignal) {
         val cur = _liveStatus.value
         val igInForeground = signal.packageName == "com.instagram.android"
-        if (igInForeground) {
-            val prev = cur.diagnostics
-            _liveStatus.value = cur.copy(
-                diagnostics = prev.copy(
-                    instagramInForeground = true,
-                    relevantEventsCount = prev.relevantEventsCount + 1,
-                    recentEventTypes = (listOf(signal.eventType) + prev.recentEventTypes).take(8)
-                )
-            )
-        } else {
-            _liveStatus.value = cur.copy(
-                diagnostics = cur.diagnostics.copy(instagramInForeground = false)
-            )
-        }
+        val prevDiag = cur.diagnostics
+
+        val updatedEvents = if (igInForeground) {
+            (listOf(signal.eventType) + prevDiag.recentEventTypes).take(8)
+        } else prevDiag.recentEventTypes
 
         if (!cur.trackingEnabled || cur.isPaused) {
+            _liveStatus.value = cur.copy(
+                diagnostics = prevDiag.copy(
+                    instagramInForeground = igInForeground,
+                    rawEventCount = prevDiag.rawEventCount + 1,
+                    recentEventTypes = updatedEvents
+                )
+            )
             return
         }
 
         val result = stateMachine.onSignal(signal)
+        android.util.Log.d(
+            "ReelWrappedAcc",
+            "decision screen=${result.screen}(${result.screenConfidence}) state=${result.state} new=${result.isNewReelTransition} dup=${result.isRejectedDuplicate} nonReels=${result.isRejectedNonReels} reason=${result.reason}"
+        )
+        val isCandidate = result.screen == InstagramScreen.INSTAGRAM_REELS &&
+            (signal.eventType == AccessibilitySignal.EVENT_VIEW_SCROLLED || result.isNewReelTransition)
 
-        // Never inspect or extract metadata from DMs or non-Reels screens
-        val extracted = if (result.state == TrackingState.REELS_ACTIVE) {
+        val extracted = if (result.screen == InstagramScreen.INSTAGRAM_REELS) {
             MetadataExtractor.extract(signal.rootNode)
         } else null
 
-        val prevDiag = _liveStatus.value.diagnostics
-        val updatedEvents = (listOf(signal.eventType) + prevDiag.recentEventTypes).take(8)
-        val isRejectedDup = !result.isNewReelTransition &&
-            result.state == TrackingState.REELS_ACTIVE &&
-            result.reason.contains("Duplicate", ignoreCase = true)
-
-        _liveStatus.value = _liveStatus.value.copy(
-            trackingState = result.state,
-            diagnostics = prevDiag.copy(
-                instagramInForeground = igInForeground,
-                reelsInterfaceDetected = result.state == TrackingState.REELS_ACTIVE,
-                recentEventTypes = updatedEvents,
-                detectedTransitionsCount = prevDiag.detectedTransitionsCount + if (result.isNewReelTransition) 1 else 0,
-                rejectedDuplicatesCount = prevDiag.rejectedDuplicatesCount + if (isRejectedDup) 1 else 0
-            )
+        val nextDiag = prevDiag.copy(
+            instagramInForeground = igInForeground,
+            reelsInterfaceDetected = result.screen == InstagramScreen.INSTAGRAM_REELS,
+            rawEventCount = prevDiag.rawEventCount + 1,
+            candidateTransitionsCount = prevDiag.candidateTransitionsCount + if (isCandidate) 1 else 0,
+            acceptedTransitionsCount = prevDiag.acceptedTransitionsCount + if (result.isNewReelTransition) 1 else 0,
+            rejectedDuplicatesCount = prevDiag.rejectedDuplicatesCount + if (result.isRejectedDuplicate) 1 else 0,
+            rejectedNonReelsCount = prevDiag.rejectedNonReelsCount + if (result.isRejectedNonReels) 1 else 0,
+            lastRejectionReason = if (!result.isNewReelTransition && (result.isRejectedDuplicate || result.isRejectedNonReels)) {
+                result.reason
+            } else prevDiag.lastRejectionReason,
+            recentEventTypes = updatedEvents
         )
 
-        scope.launch {
-            if (result.state != TrackingState.DIRECT_MESSAGES &&
-                (_liveStatus.value.uiInspectorEnabled || result.isNewReelTransition || result.sessionStarted || result.sessionEnded)
-            ) {
-                accessibilityLogDao.insert(
-                    AccessibilityLogEntity(
-                        timestampMs = signal.timestampMs,
-                        eventType = signal.eventType,
-                        stateAfter = result.state.name,
-                        summary = "${result.reason} | creator=${extracted?.creatorUsername ?: "-"}"
-                    )
+        // Emit live elapsed duration while actively watching a Reel (zero double counting)
+        val liveActiveElapsed = if (activeReelStartedAtMs > 0L && result.screen == InstagramScreen.INSTAGRAM_REELS) {
+            (signal.timestampMs - activeReelStartedAtMs).coerceAtLeast(0L)
+        } else 0L
+        val liveSessionElapsed = if (activeSessionStartedAtMs > 0L && result.screen == InstagramScreen.INSTAGRAM_REELS) {
+            (signal.timestampMs - activeSessionStartedAtMs).coerceAtLeast(0L)
+        } else 0L
+
+        _liveStatus.value = _liveStatus.value.copy(
+            detectedScreen = result.screen,
+            screenConfidence = result.screenConfidence,
+            trackingState = result.state,
+            todayDurationMs = authoritativeTodayDurationMs + liveActiveElapsed,
+            currentSessionDurationMs = liveSessionElapsed,
+            diagnostics = nextDiag
+        )
+
+        // Never log DMs or private conversations
+        if (result.screen != InstagramScreen.INSTAGRAM_DIRECT_MESSAGES &&
+            result.screen != InstagramScreen.INSTAGRAM_CONVERSATION &&
+            (_liveStatus.value.uiInspectorEnabled || result.isNewReelTransition || result.sessionStarted || result.sessionEnded)
+        ) {
+            accessibilityLogDao.insert(
+                AccessibilityLogEntity(
+                    timestampMs = signal.timestampMs,
+                    eventType = signal.eventType,
+                    stateAfter = "${result.screen.name} -> ${result.state.name}",
+                    summary = "${result.reason} | creator=${extracted?.creatorUsername ?: "-"}"
                 )
+            )
+        }
+
+        if (result.sessionStarted && activeSessionId == null) {
+            activeSessionReelCount = 0
+            activeSessionStartedAtMs = signal.timestampMs
+            activeSessionId = sessionDao.insert(
+                TrackingSessionEntity(startedAtMs = signal.timestampMs)
+            )
+        }
+
+        if (result.isNewReelTransition) {
+            if (activeReelStartedAtMs > 0L) {
+                previousReelCreator = pendingMetadata.creatorUsername
+                finalizePendingReel(result.previousReelDurationMs, signal.timestampMs)
             }
+            activeReelStartedAtMs = signal.timestampMs
+            activeReelTransitionAtMs = signal.timestampMs
 
-            if (result.sessionStarted && activeSessionId == null) {
-                activeSessionReelCount = 0
-                activeSessionStartedAtMs = signal.timestampMs
-                activeSessionId = sessionDao.insert(
-                    TrackingSessionEntity(startedAtMs = signal.timestampMs)
-                )
-            }
-
-            if (result.isNewReelTransition) {
-                if (activeReelStartedAtMs > 0L) {
-                    previousReelCreator = pendingMetadata.creatorUsername
-                    finalizePendingReel(result.previousReelDurationMs, signal.timestampMs)
-                }
-                activeReelStartedAtMs = signal.timestampMs
-                activeReelTransitionAtMs = signal.timestampMs
-
-                // Reject stale creator if Instagram hasn't updated clips_author_username yet (< 450ms)
-                val cleanExtracted = extracted?.let { ext ->
-                    if (ext.creatorUsername != null &&
-                        ext.creatorUsername == previousReelCreator &&
-                        (signal.timestampMs - activeReelTransitionAtMs) < 450L
-                    ) {
-                        _liveStatus.value = _liveStatus.value.copy(
-                            diagnostics = _liveStatus.value.diagnostics.copy(
-                                rejectedStaleMetadataCount = _liveStatus.value.diagnostics.rejectedStaleMetadataCount + 1
-                            )
-                        )
-                        ext.copy(creatorUsername = null)
-                    } else ext
-                }
-                pendingMetadata = cleanExtracted ?: ReelMetadataSnapshot()
-                activeSessionReelCount++
-
-                val today = LocalDate.now().toString()
-                val existingDaily = dailyStatDao.getByDate(today) ?: DailyStatEntity(dateIso = today)
-                val updatedDaily = existingDaily.copy(
-                    totalTransitions = existingDaily.totalTransitions + 1
-                )
-                dailyStatDao.upsert(updatedDaily)
-
-                val summary = "Reel #${updatedDaily.totalTransitions} · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Loading..."}"
-                _liveStatus.value = _liveStatus.value.copy(
-                    todayReelsCount = updatedDaily.totalTransitions,
-                    currentSessionReelsCount = activeSessionReelCount,
-                    lastDetectedSummary = summary,
-                    diagnostics = _liveStatus.value.diagnostics.copy(
-                        lastSuccessfulEventSummary = summary,
-                        lastSuccessfulEventAtMs = signal.timestampMs,
-                        lastMetadataSummary = "creator=${pendingMetadata.creatorUsername ?: "-"}, audio=${pendingMetadata.audioTitle ?: "-"}, tags=${pendingMetadata.hashtags.size}"
-                    )
-                )
-            } else if (extracted != null && result.state == TrackingState.REELS_ACTIVE) {
-                // Delayed metadata enrichment for current Reel (never increments counter)
-                val withinStaleWindow = (signal.timestampMs - activeReelTransitionAtMs) < 450L
-                val safeExtracted = if (withinStaleWindow &&
-                    extracted.creatorUsername != null &&
-                    extracted.creatorUsername == previousReelCreator
+            val cleanExtracted = extracted?.let { ext ->
+                if (ext.creatorUsername != null &&
+                    ext.creatorUsername == previousReelCreator &&
+                    (signal.timestampMs - activeReelTransitionAtMs) < 450L
                 ) {
                     _liveStatus.value = _liveStatus.value.copy(
                         diagnostics = _liveStatus.value.diagnostics.copy(
                             rejectedStaleMetadataCount = _liveStatus.value.diagnostics.rejectedStaleMetadataCount + 1
                         )
                     )
-                    extracted.copy(creatorUsername = null)
-                } else extracted
-                pendingMetadata = mergeMetadata(pendingMetadata, safeExtracted)
+                    ext.copy(creatorUsername = null)
+                } else ext
+            }
+            pendingMetadata = cleanExtracted ?: ReelMetadataSnapshot()
+
+            // Strictly +1 atomic increment on the single authoritative counter
+            authoritativeTodayCount += 1
+            activeSessionReelCount += 1
+
+            val latencyMs = (System.currentTimeMillis() - signal.timestampMs).coerceAtLeast(0L)
+            val summary = "Reel #$authoritativeTodayCount · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Creator unknown"}"
+
+            // Emit immediately to Floating Counter & Dashboard StateFlow
+            _liveStatus.value = _liveStatus.value.copy(
+                todayReelsCount = authoritativeTodayCount,
+                currentSessionReelsCount = activeSessionReelCount,
+                lastDetectedSummary = summary,
+                diagnostics = _liveStatus.value.diagnostics.copy(
+                    lastDetectionToCounterLatencyMs = latencyMs,
+                    lastSuccessfulEventSummary = summary,
+                    lastSuccessfulEventAtMs = signal.timestampMs,
+                    lastMetadataSummary = "creator=${pendingMetadata.creatorUsername ?: "-"}, audio=${pendingMetadata.audioTitle ?: "-"}, tags=${pendingMetadata.hashtags.size}"
+                )
+            )
+
+            // Persist atomically to Room
+            val today = LocalDate.now().toString()
+            val existingDaily = dailyStatDao.getByDate(today) ?: DailyStatEntity(dateIso = today)
+            dailyStatDao.upsert(
+                existingDaily.copy(totalTransitions = authoritativeTodayCount)
+            )
+        } else if (extracted != null && result.screen == InstagramScreen.INSTAGRAM_REELS) {
+            val withinStaleWindow = (signal.timestampMs - activeReelTransitionAtMs) < 450L
+            val safeExtracted = if (withinStaleWindow &&
+                extracted.creatorUsername != null &&
+                extracted.creatorUsername == previousReelCreator
+            ) {
                 _liveStatus.value = _liveStatus.value.copy(
-                    lastDetectedSummary = "Reel #${_liveStatus.value.todayReelsCount} · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Creator unknown"}",
                     diagnostics = _liveStatus.value.diagnostics.copy(
-                        lastMetadataSummary = "creator=${pendingMetadata.creatorUsername ?: "-"}, audio=${pendingMetadata.audioTitle ?: "-"}, tags=${pendingMetadata.hashtags.size}"
+                        rejectedStaleMetadataCount = _liveStatus.value.diagnostics.rejectedStaleMetadataCount + 1
                     )
                 )
-            }
+                extracted.copy(creatorUsername = null)
+            } else extracted
+            pendingMetadata = mergeMetadata(pendingMetadata, safeExtracted)
+            _liveStatus.value = _liveStatus.value.copy(
+                lastDetectedSummary = "Reel #$authoritativeTodayCount · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Creator unknown"}",
+                diagnostics = _liveStatus.value.diagnostics.copy(
+                    lastMetadataSummary = "creator=${pendingMetadata.creatorUsername ?: "-"}, audio=${pendingMetadata.audioTitle ?: "-"}, tags=${pendingMetadata.hashtags.size}"
+                )
+            )
+        }
 
-            if (result.sessionEnded) {
-                finalizeCurrentReelAndSession(signal.timestampMs, result.previousReelDurationMs)
-            }
+        if (result.sessionEnded) {
+            finalizeCurrentReelAndSession(signal.timestampMs, result.previousReelDurationMs)
         }
     }
 
@@ -463,12 +575,19 @@ class TrackingCoordinator @Inject constructor(
             dailyStatDao.deleteAll()
             consentDao.deleteAll()
             accessibilityLogDao.deleteAll()
+            authoritativeTodayCount = 0
+            authoritativeTodayDurationMs = 0L
+            activeSessionReelCount = 0
             _liveStatus.value = _liveStatus.value.copy(
                 todayReelsCount = 0,
                 currentSessionReelsCount = 0,
                 todayDurationMs = 0L,
                 todayGapsCount = 0,
-                lastDetectedSummary = "Local data cleared"
+                lastDetectedSummary = "Tracking statistics reset",
+                diagnostics = DebugDiagnosticsState(
+                    activeServiceInstanceCount = _liveStatus.value.diagnostics.activeServiceInstanceCount,
+                    overlayAttachmentStatus = _liveStatus.value.diagnostics.overlayAttachmentStatus
+                )
             )
         }
     }
@@ -525,6 +644,8 @@ class TrackingCoordinator @Inject constructor(
 
         val today = LocalDate.now().toString()
         val daily = dailyStatDao.getByDate(today) ?: DailyStatEntity(dateIso = today)
+        authoritativeTodayDurationMs += dwellMs
+        _liveStatus.value = _liveStatus.value.copy(todayDurationMs = authoritativeTodayDurationMs)
 
         val reelId: Long
         if ((match.classification == MatchClassification.EXACT_REEL_ID_MATCH ||
@@ -547,17 +668,19 @@ class TrackingCoordinator @Inject constructor(
             }
             dailyStatDao.upsert(
                 daily.copy(
+                    totalTransitions = authoritativeTodayCount,
                     recognizedVideos = daily.recognizedVideos + 1,
                     repeatedAppearances = daily.repeatedAppearances + 1,
-                    totalDurationMs = daily.totalDurationMs + dwellMs
+                    totalDurationMs = authoritativeTodayDurationMs
                 )
             )
         } else {
             reelId = insertNewReel(fingerprint.fingerprintHex, primaryGenre, secondaryGenres, topConfidence, audioLabel, dwellMs, nowMs, match.classification)
             dailyStatDao.upsert(
                 daily.copy(
+                    totalTransitions = authoritativeTodayCount,
                     recognizedVideos = daily.recognizedVideos + if (fingerprint.hasSufficientSignal) 1 else 0,
-                    totalDurationMs = daily.totalDurationMs + dwellMs
+                    totalDurationMs = authoritativeTodayDurationMs
                 )
             )
         }

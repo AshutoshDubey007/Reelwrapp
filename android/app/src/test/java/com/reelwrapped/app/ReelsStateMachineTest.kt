@@ -3,109 +3,228 @@ package com.reelwrapped.app
 import com.google.common.truth.Truth.assertThat
 import com.reelwrapped.app.tracking.AccessibilityNodeSnapshot
 import com.reelwrapped.app.tracking.AccessibilitySignal
+import com.reelwrapped.app.tracking.InstagramScreen
 import com.reelwrapped.app.tracking.ReelsStateMachine
 import com.reelwrapped.app.tracking.TrackingState
 import org.junit.Test
 
 class ReelsStateMachineTest {
 
-    private fun reelsNode(creator: String, caption: String): AccessibilityNodeSnapshot {
+    private fun reelsNode(creator: String, caption: String, likesText: String = "Like number is 100. View likes"): AccessibilityNodeSnapshot {
         return AccessibilityNodeSnapshot(
+            viewIdResourceName = "com.instagram.android:id/clips_viewer_view_pager",
             className = "androidx.viewpager.widget.ViewPager",
             isScrollable = true,
             isFullScreenBounds = true,
             children = listOf(
-                AccessibilityNodeSnapshot(text = creator),
-                AccessibilityNodeSnapshot(text = caption),
+                AccessibilityNodeSnapshot(
+                    viewIdResourceName = "com.instagram.android:id/clips_author_username",
+                    text = "$creator\u00A0\u00A0"
+                ),
+                AccessibilityNodeSnapshot(
+                    viewIdResourceName = "com.instagram.android:id/clips_caption_component",
+                    children = listOf(AccessibilityNodeSnapshot(text = caption))
+                ),
                 AccessibilityNodeSnapshot(contentDescription = "Like"),
-                AccessibilityNodeSnapshot(contentDescription = "123 comments"),
-                AccessibilityNodeSnapshot(contentDescription = "Share")
+                AccessibilityNodeSnapshot(viewIdResourceName = "com.instagram.android:id/like_count", text = likesText),
+                AccessibilityNodeSnapshot(contentDescription = "Comment number is 91. View comments"),
+                AccessibilityNodeSnapshot(viewIdResourceName = "com.instagram.android:id/direct_share_button", contentDescription = "Share")
+            )
+        )
+    }
+
+    private fun homeFeedNode(postIdx: Int): AccessibilityNodeSnapshot {
+        return AccessibilityNodeSnapshot(
+            children = listOf(
+                AccessibilityNodeSnapshot(viewIdResourceName = "com.instagram.android:id/feed_tab", isSelected = true),
+                AccessibilityNodeSnapshot(viewIdResourceName = "com.instagram.android:id/row_feed_photo", contentDescription = "Photo $postIdx"),
+                AccessibilityNodeSnapshot(contentDescription = "Like"),
+                AccessibilityNodeSnapshot(contentDescription = "Comment"),
+                AccessibilityNodeSnapshot(contentDescription = "Share"),
+                AccessibilityNodeSnapshot(contentDescription = "Audio")
+            )
+        )
+    }
+
+    private fun messagesNode(inConversation: Boolean): AccessibilityNodeSnapshot {
+        return AccessibilityNodeSnapshot(
+            children = listOf(
+                AccessibilityNodeSnapshot(viewIdResourceName = "com.instagram.android:id/direct_tab", isSelected = true),
+                AccessibilityNodeSnapshot(
+                    viewIdResourceName = if (inConversation) "com.instagram.android:id/row_thread_composer_edittext" else "com.instagram.android:id/direct_inbox_list",
+                    text = if (inConversation) "Message..." else "Ask Meta AI or Search",
+                    isEditable = inConversation
+                )
             )
         )
     }
 
     @Test
-    fun `detects reel entry, scroll transition with pager index, and filters comment sheet`() {
+    fun `zero false positives on home feed posts, DMs, conversations, likes, comments, and video loops`() {
         val sm = ReelsStateMachine()
+        var acceptedCount = 0
 
-        // Must NOT be blocked by "123 comments" button description!
+        // 1. Scroll through 20 normal Instagram Home Feed posts -> MUST be 0
+        for (i in 1..20) {
+            val res = sm.onSignal(
+                AccessibilitySignal(
+                    packageName = "com.instagram.android",
+                    eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                    timestampMs = i * 1000L,
+                    toIndex = i,
+                    rootNode = homeFeedNode(i)
+                )
+            )
+            assertThat(res.screen).isEqualTo(InstagramScreen.INSTAGRAM_HOME_FEED)
+            if (res.isNewReelTransition) acceptedCount++
+        }
+        assertThat(acceptedCount).isEqualTo(0)
+
+        // 2. Open Instagram messages 10 times & scroll conversations -> MUST be 0
+        for (i in 1..10) {
+            val dmRes = sm.onSignal(
+                AccessibilitySignal(
+                    packageName = "com.instagram.android",
+                    eventType = AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED,
+                    timestampMs = 30_000L + i * 500L,
+                    rootNode = messagesNode(inConversation = i % 2 == 0)
+                )
+            )
+            assertThat(dmRes.screen).isAnyOf(
+                InstagramScreen.INSTAGRAM_DIRECT_MESSAGES,
+                InstagramScreen.INSTAGRAM_CONVERSATION
+            )
+            if (dmRes.isNewReelTransition) acceptedCount++
+        }
+        assertThat(acceptedCount).isEqualTo(0)
+
+        // 3. Enter Reels (1st Reel) -> +1
         val enter = sm.onSignal(
             AccessibilitySignal(
                 packageName = "com.instagram.android",
                 eventType = AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED,
-                timestampMs = 1000L,
+                timestampMs = 50_000L,
                 toIndex = 0,
-                rootNode = reelsNode("@creator1", "First reel caption here!")
+                rootNode = reelsNode("creator0", "First reel")
             )
         )
-        assertThat(enter.state).isEqualTo(TrackingState.REELS_ACTIVE)
         assertThat(enter.isNewReelTransition).isTrue()
-        assertThat(enter.sessionStarted).isTrue()
+        acceptedCount++
 
-        // Duplicate event within debounce should NOT count
-        val dup = sm.onSignal(
-            AccessibilitySignal(
-                packageName = "com.instagram.android",
-                eventType = AccessibilitySignal.EVENT_WINDOW_CONTENT_CHANGED,
-                timestampMs = 1400L,
-                rootNode = reelsNode("@creator1", "First reel caption here!")
+        // 4. Like/unlike, UFI number animation, video loop, duplicate events -> MUST be 0 extra
+        for (tick in 1..5) {
+            val loop = sm.onSignal(
+                AccessibilitySignal(
+                    packageName = "com.instagram.android",
+                    eventType = AccessibilitySignal.EVENT_WINDOW_CONTENT_CHANGED,
+                    timestampMs = 50_000L + tick * 1500L,
+                    rootNode = reelsNode("creator0", "First reel", likesText = "Like number is ${100 + tick}. View likes")
+                )
             )
-        )
-        assertThat(dup.isNewReelTransition).isFalse()
+            assertThat(loop.isNewReelTransition).isFalse()
+        }
 
-        // Opening comments sheet (with editable input) should NOT count as a new Reel
+        // 5. Open and close comments, return to same Reel -> MUST be 0 extra
         val comments = sm.onSignal(
             AccessibilitySignal(
                 packageName = "com.instagram.android",
                 eventType = AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED,
-                timestampMs = 3000L,
+                timestampMs = 60_000L,
                 rootNode = AccessibilityNodeSnapshot(
-                    children = listOf(
-                        AccessibilityNodeSnapshot(text = "Comments"),
-                        AccessibilityNodeSnapshot(text = "Add a comment...", isEditable = true)
-                    )
+                    children = listOf(AccessibilityNodeSnapshot(text = "Add a comment...", isEditable = true))
                 )
             )
         )
-        assertThat(comments.state).isEqualTo(TrackingState.OVERLAY_COMMENTS)
+        assertThat(comments.state).isEqualTo(TrackingState.REELS_INTERRUPTED)
         assertThat(comments.isNewReelTransition).isFalse()
 
-        // Returning to same Reel should NOT count as a new Reel
         val backToSame = sm.onSignal(
             AccessibilitySignal(
                 packageName = "com.instagram.android",
                 eventType = AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED,
-                timestampMs = 5000L,
+                timestampMs = 62_000L,
                 toIndex = 0,
-                rootNode = reelsNode("@creator1", "First reel caption here!")
+                rootNode = reelsNode("creator0", "First reel")
             )
         )
-        assertThat(backToSame.state).isEqualTo(TrackingState.REELS_ACTIVE)
         assertThat(backToSame.isNewReelTransition).isFalse()
 
-        // Scrolling pager to index 1 even with minimal metadata SHOULD count
-        val nextReel = sm.onSignal(
+        // 6. Rapidly swipe through 20 individual Reels (every 350ms) -> MUST count exactly 20
+        for (idx in 1..20) {
+            val swipe = sm.onSignal(
+                AccessibilitySignal(
+                    packageName = "com.instagram.android",
+                    eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                    timestampMs = 70_000L + idx * 350L,
+                    sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                    toIndex = idx,
+                    rootNode = reelsNode("creator$idx", "Caption $idx")
+                )
+            )
+            assertThat(swipe.isNewReelTransition).isTrue()
+            acceptedCount++
+        }
+        assertThat(acceptedCount).isEqualTo(21) // 1 initial + 20 swipes
+
+        // 7. Navigate from Reels to Messages -> MUST NOT count
+        val toDm = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED,
+                timestampMs = 80_000L,
+                rootNode = messagesNode(inConversation = false)
+            )
+        )
+        assertThat(toDm.screen).isEqualTo(InstagramScreen.INSTAGRAM_DIRECT_MESSAGES)
+        assertThat(toDm.isNewReelTransition).isFalse()
+
+        // 8. Metadata-independent counting & recycled ViewPager (from=2 to=2)
+        val noMetaEnter = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED,
+                timestampMs = 90_000L,
+                sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                toIndex = 2,
+                rootNode = AccessibilityNodeSnapshot(viewIdResourceName = "com.instagram.android:id/clips_viewer_view_pager")
+            )
+        )
+        assertThat(noMetaEnter.isNewReelTransition).isTrue()
+
+        val recycledSwipe = sm.onSignal(
             AccessibilitySignal(
                 packageName = "com.instagram.android",
                 eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
-                timestampMs = 7000L,
-                toIndex = 1,
-                rootNode = reelsNode("creator2", "")
+                timestampMs = 91_000L,
+                sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                fromIndex = 2,
+                toIndex = 2,
+                rootNode = AccessibilityNodeSnapshot(viewIdResourceName = "com.instagram.android:id/clips_viewer_view_pager")
             )
         )
-        assertThat(nextReel.isNewReelTransition).isTrue()
-        assertThat(nextReel.previousReelDurationMs).isEqualTo(6000L)
+        assertThat(recycledSwipe.isNewReelTransition).isTrue()
 
-        // Leaving Instagram ends session
-        val leave = sm.onSignal(
+        // 9. Delayed creator/caption load (2048) after swipe MUST NOT double-count!
+        val delayedMetadata = sm.onSignal(
             AccessibilitySignal(
-                packageName = "com.android.launcher",
-                eventType = AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED,
-                timestampMs = 10000L,
-                rootNode = null
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_WINDOW_CONTENT_CHANGED,
+                timestampMs = 93_000L,
+                rootNode = reelsNode("brand_new_creator", "Loaded 2s later")
             )
         )
-        assertThat(leave.state).isEqualTo(TrackingState.IDLE)
-        assertThat(leave.sessionEnded).isTrue()
+        assertThat(delayedMetadata.isNewReelTransition).isFalse()
+
+        // 10. Transient unknown frame (<5s) holds REEL_ACTIVE without flicker or re-entry count
+        val transientUnknown = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_WINDOW_CONTENT_CHANGED,
+                timestampMs = 94_000L,
+                rootNode = AccessibilityNodeSnapshot(text = "Loading")
+            )
+        )
+        assertThat(transientUnknown.state).isEqualTo(TrackingState.REEL_ACTIVE)
+        assertThat(transientUnknown.isNewReelTransition).isFalse()
     }
 }

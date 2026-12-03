@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+:root {
+  --bg-charcoal: #0d0d10;
+  --surface-charcoal: #17171c;
+  --border-charcoal: #24242e;
+  --accent-purple: #a78bfa;
+  --accent-magenta: #ec4899;
+  --accent-orange: #fb923c;
+}
+
+body {
+  background-color: var(--bg-charcoal);
+  color: #f5f5f7;
+  font-family: Inter, system-ui, -apple-system, sans-serif;
+}

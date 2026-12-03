@@ -19,11 +19,11 @@ object GenreClassifier {
     private val keywordMap: Map<GenreCategory, List<String>> = mapOf(
         GenreCategory.COMEDY to listOf(
             "funny", "comedy", "skit", "joke", "laugh", "relatable", "parody", "standup", "prank",
-            "hasna", "mazaak", "chutkula", "हंसी", "कॉमेडी", "मजाक"
+            "hasna", "mazaak", "chutkula", "हंसी", "कॉमेडी", "मजाक", "kabhi", "logic", "lmao", "lol"
         ),
         GenreCategory.MEMES to listOf(
             "meme", "memes", "shitpost", "pov", "bro", "literally me", "dank", "trend",
-            "bakchodi", "moyemoye", "मीम"
+            "bakchodi", "moyemoye", "मीम", "😂", "🤣"
         ),
         GenreCategory.FITNESS to listOf(
             "workout", "gym", "fitness", "cardio", "protein", "lift", "hypertrophy", "squat", "deadlift", "calisthenics",
@@ -55,7 +55,7 @@ object GenreClassifier {
         ),
         GenreCategory.EDUCATION to listOf(
             "learn", "tutorial", "explained", "science", "history", "math", "study", "lesson", "fact", "howto",
-            "padhai", "seekho", "gyan", "पढ़ाई", "ज्ञान", "सीखो"
+            "education", "university", "college", "course", "exam", "padhai", "seekho", "gyan", "पढ़ाई", "ज्ञान", "सीखो"
         ),
         GenreCategory.BUSINESS to listOf(
             "startup", "entrepreneur", "business", "marketing", "saas", "founder", "brand", "ecommerce", "b2b",
@@ -79,11 +79,11 @@ object GenreClassifier {
         ),
         GenreCategory.LIFESTYLE to listOf(
             "lifestyle", "routine", "morning routine", "day in my life", "vlog", "aesthetic", "minimalist",
-            "zindagi", "जिंदगी"
+            "skincare", "pigmentation", "acne", "serum", "grooming", "beard", "zindagi", "जिंदगी"
         ),
         GenreCategory.MUSIC to listOf(
             "music", "song", "singer", "guitar", "piano", "beats", "remix", "cover", "concert", "lyrics",
-            "gaana", "sangeet", "bollywood", "गाना", "संगीत"
+            "spotify", "spotifywrapped", "spotifywrapped2026", "unplugged", "gaana", "sangeet", "bollywood", "गाना", "संगीत"
         ),
         GenreCategory.DANCE to listOf(
             "dance", "choreography", "dancer", "hiphop", "ballet", "reelsdance",
@@ -91,7 +91,7 @@ object GenreClassifier {
         ),
         GenreCategory.MOVIES to listOf(
             "movie", "film", "cinema", "trailer", "actor", "director", "netflix", "scene", "series",
-            "फिल्म", "सिनेमा"
+            "anime", "tvアニメ", "アニメ", "फिल्म", "सिनेमा"
         ),
         GenreCategory.MOTIVATION to listOf(
             "motivation", "mindset", "discipline", "grind", "hustle", "inspire", "success", "quotes",
@@ -140,8 +140,8 @@ object GenreClassifier {
                 if (pattern.containsMatchIn(descTokens)) weightedHits += 0.8f
                 if (pattern.containsMatchIn(audioTokens)) weightedHits += 0.6f
             }
-            if (weightedHits >= 1.2f) {
-                val confidence = (weightedHits / 3.0f).coerceIn(0.15f, 0.96f)
+            if (weightedHits >= 0.8f) {
+                val confidence = (weightedHits / 2.4f).coerceIn(0.30f, 0.96f)
                 if (confidence >= MIN_CONFIDENCE_THRESHOLD) {
                     scores.add(GenrePrediction(category, confidence))
                 }

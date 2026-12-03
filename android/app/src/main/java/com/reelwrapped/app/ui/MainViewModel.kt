@@ -8,10 +8,13 @@ import com.reelwrapped.app.data.local.AccessibilityLogDao
 import com.reelwrapped.app.data.local.AccessibilityLogEntity
 import com.reelwrapped.app.data.local.CounterSize
 import com.reelwrapped.app.data.local.DailyStatDao
+import com.reelwrapped.app.data.local.DailyStatEntity
 import com.reelwrapped.app.data.local.NameCountTuple
+import com.reelwrapped.app.data.local.OverlayTheme
 import com.reelwrapped.app.data.local.RecognizedReelDao
 import com.reelwrapped.app.data.local.RecognizedReelEntity
 import com.reelwrapped.app.data.local.TrackingSessionDao
+import com.reelwrapped.app.data.local.TrackingSessionEntity
 import com.reelwrapped.app.domain.model.CounterMode
 import com.reelwrapped.app.tracking.LiveTrackingStatus
 import com.reelwrapped.app.tracking.TrackingCoordinator
@@ -34,6 +37,12 @@ class MainViewModel @Inject constructor(
     val liveStatus: StateFlow<LiveTrackingStatus> = coordinator.liveStatus
 
     val recentReels: StateFlow<List<RecognizedReelEntity>> = reelDao.observeRecentReels()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val sessions: StateFlow<List<TrackingSessionEntity>> = sessionDao.observeRecentSessions()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val dailyStats: StateFlow<List<DailyStatEntity>> = dailyStatDao.observeRecentDays()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val topCreators: StateFlow<List<NameCountTuple>> = reelDao.observeTopCreators()
@@ -66,6 +75,11 @@ class MainViewModel @Inject constructor(
     fun togglePause() = coordinator.togglePause()
     fun setCounterMode(mode: CounterMode) = coordinator.setCounterMode(mode)
     fun setCounterSize(size: CounterSize) = coordinator.setCounterSize(size)
+    fun setPillOpacity(percent: Int) = coordinator.setPillOpacity(percent)
+    fun setOverlayTheme(theme: OverlayTheme) = coordinator.setOverlayTheme(theme)
+    fun setMilestonesEnabled(enabled: Boolean) = coordinator.setMilestonesEnabled(enabled)
+    fun setOverlayHapticsEnabled(enabled: Boolean) = coordinator.setOverlayHapticsEnabled(enabled)
+    fun toggleTestOverlay() = coordinator.toggleTestOverlay()
     fun setUiInspectorEnabled(enabled: Boolean) = coordinator.setUiInspectorEnabled(enabled)
     fun recordConsent(type: String, granted: Boolean) = coordinator.recordConsent(type, granted)
     fun clearLocalData() = coordinator.clearAllLocalData()

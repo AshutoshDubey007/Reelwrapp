@@ -8,6 +8,8 @@ data class AccessibilityNodeSnapshot(
     val isScrollable: Boolean = false,
     val isFullScreenBounds: Boolean = false,
     val isEditable: Boolean = false,
+    val isVisibleToUser: Boolean = true,
+    val isSelected: Boolean = false,
     val children: List<AccessibilityNodeSnapshot> = emptyList()
 ) {
     fun flatten(): Sequence<AccessibilityNodeSnapshot> = sequence {
@@ -18,20 +20,38 @@ data class AccessibilityNodeSnapshot(
     }
 }
 
+enum class InstagramScreen {
+    OUTSIDE_INSTAGRAM,
+    INSTAGRAM_HOME_FEED,
+    INSTAGRAM_REELS,
+    INSTAGRAM_DIRECT_MESSAGES,
+    INSTAGRAM_CONVERSATION,
+    INSTAGRAM_EXPLORE,
+    INSTAGRAM_SEARCH,
+    INSTAGRAM_PROFILE,
+    INSTAGRAM_STORIES,
+    INSTAGRAM_COMMENTS,
+    INSTAGRAM_SHARE_SHEET,
+    INSTAGRAM_SETTINGS,
+    INSTAGRAM_UNKNOWN
+}
+
 enum class TrackingState {
-    IDLE,
-    INSTAGRAM_OTHER,
-    REELS_ACTIVE,
-    OVERLAY_COMMENTS,
-    OVERLAY_SHARE,
-    CREATOR_PROFILE,
-    DIRECT_MESSAGES,
-    PAUSED
+    OUTSIDE_INSTAGRAM,
+    INSTAGRAM_NON_REELS,
+    REELS_CANDIDATE,
+    REEL_ACTIVE,
+    REELS_INTERRUPTED,
+    TRACKING_PAUSED
 }
 
 data class StateTransitionResult(
     val state: TrackingState,
+    val screen: InstagramScreen,
+    val screenConfidence: Float,
     val isNewReelTransition: Boolean,
+    val isRejectedDuplicate: Boolean,
+    val isRejectedNonReels: Boolean,
     val sessionStarted: Boolean,
     val sessionEnded: Boolean,
     val previousReelDurationMs: Long,
@@ -43,6 +63,7 @@ data class AccessibilitySignal(
     val eventType: Int,
     val timestampMs: Long,
     val windowClassName: String? = null,
+    val sourceViewId: String? = null,
     val fromIndex: Int = -1,
     val toIndex: Int = -1,
     val scrollY: Int = -1,
@@ -56,45 +77,62 @@ data class AccessibilitySignal(
 }
 
 /**
- * Deterministic state machine for Instagram Reels tracking.
- * Prevents false Reel counts from likes, comments, shares, profile visits,
- * DMs, loading indicators, and duplicate accessibility events.
+ * Strict, deterministic state machine for Instagram Reels tracking.
+ *
+ * Guarantees:
+ * - Only counts when InstagramScreen.INSTAGRAM_REELS is positively identified on visible nodes.
+ * - Never counts on Home Feed posts, Direct Messages, Conversations, Profiles, Comments, Shares, or Unknown screens.
+ * - Never counts video loops, UFI like/comment number animations, or duplicate accessibility events.
+ * - Supports rapid scrolling via ViewPager index changes (toIndex) without fixed long cooldowns.
  */
 class ReelsStateMachine(
     private val config: ReelsSignatureConfig = ReelsSignatureConfig()
 ) {
-    var currentState: TrackingState = TrackingState.IDLE
+    var currentState: TrackingState = TrackingState.OUTSIDE_INSTAGRAM
+        private set
+
+    var currentScreen: InstagramScreen = InstagramScreen.OUTSIDE_INSTAGRAM
         private set
 
     private var isUserPaused: Boolean = false
-    private var lastTransitionAtMs: Long = 0L
+    private var lastAcceptedTransitionAtMs: Long = 0L
     private var currentReelStartedAtMs: Long = 0L
-    private var lastReelSignatureHash: Int = 0
+    private var lastReelIdentityKey: String? = null
+    private var lastReelCreator: String? = null
     private var lastPagerIndex: Int = -1
+    private var unknownSinceMs: Long = 0L
 
     fun setPaused(paused: Boolean, timestampMs: Long): StateTransitionResult {
         isUserPaused = paused
-        if (paused && currentState != TrackingState.PAUSED) {
-            val wasInReels = currentState == TrackingState.REELS_ACTIVE
+        if (paused && currentState != TrackingState.TRACKING_PAUSED) {
+            val wasInReels = currentState == TrackingState.REEL_ACTIVE || currentState == TrackingState.REELS_INTERRUPTED
             val dwell = if (wasInReels && currentReelStartedAtMs > 0L) {
                 (timestampMs - currentReelStartedAtMs).coerceAtLeast(0L)
             } else 0L
-            currentState = TrackingState.PAUSED
+            currentState = TrackingState.TRACKING_PAUSED
             currentReelStartedAtMs = 0L
             return StateTransitionResult(
                 state = currentState,
+                screen = currentScreen,
+                screenConfidence = 0f,
                 isNewReelTransition = false,
+                isRejectedDuplicate = false,
+                isRejectedNonReels = false,
                 sessionStarted = false,
                 sessionEnded = wasInReels,
                 previousReelDurationMs = dwell,
                 reason = "User paused tracking"
             )
         }
-        if (!paused && currentState == TrackingState.PAUSED) {
-            currentState = TrackingState.IDLE
+        if (!paused && currentState == TrackingState.TRACKING_PAUSED) {
+            currentState = TrackingState.OUTSIDE_INSTAGRAM
             return StateTransitionResult(
                 state = currentState,
+                screen = currentScreen,
+                screenConfidence = 0f,
                 isNewReelTransition = false,
+                isRejectedDuplicate = false,
+                isRejectedNonReels = false,
                 sessionStarted = false,
                 sessionEnded = false,
                 previousReelDurationMs = 0L,
@@ -109,210 +147,373 @@ class ReelsStateMachine(
             return noOp("Tracking paused")
         }
 
-        val pkg = signal.packageName
-        if (pkg != config.targetPackage) {
-            return leaveInstagramIfActive(signal.timestampMs, "Foreground package changed to $pkg")
+        if (signal.packageName != config.targetPackage) {
+            currentScreen = InstagramScreen.OUTSIDE_INSTAGRAM
+            return leaveInstagramIfActive(signal.timestampMs, "Foreground package: ${signal.packageName}")
         }
 
-        val root = signal.rootNode
-        if (root == null) {
-            return noOp("No window root node")
-        }
-
+        val root = signal.rootNode ?: return noOp("No window root node")
         val nodes = root.flatten().toList()
-        val detectedContext = classifyContext(nodes)
+        if (nodes.isEmpty()) return noOp("No nodes")
 
-        when (detectedContext) {
-            TrackingState.OVERLAY_COMMENTS,
-            TrackingState.OVERLAY_SHARE,
-            TrackingState.DIRECT_MESSAGES,
-            TrackingState.CREATOR_PROFILE,
-            TrackingState.INSTAGRAM_OTHER -> {
-                val wasActive = currentState == TrackingState.REELS_ACTIVE
-                currentState = detectedContext
-                return StateTransitionResult(
+        val (screen, confidence) = classifyScreen(nodes, signal.sourceViewId)
+        currentScreen = screen
+
+        return when (screen) {
+            InstagramScreen.INSTAGRAM_COMMENTS,
+            InstagramScreen.INSTAGRAM_SHARE_SHEET -> {
+                val wasActive = currentState == TrackingState.REEL_ACTIVE
+                if (wasActive || currentState == TrackingState.REELS_INTERRUPTED) {
+                    currentState = TrackingState.REELS_INTERRUPTED
+                } else {
+                    currentState = TrackingState.INSTAGRAM_NON_REELS
+                }
+                StateTransitionResult(
                     state = currentState,
+                    screen = screen,
+                    screenConfidence = confidence,
                     isNewReelTransition = false,
+                    isRejectedDuplicate = false,
+                    isRejectedNonReels = true,
                     sessionStarted = false,
                     sessionEnded = false,
                     previousReelDurationMs = 0L,
-                    reason = if (wasActive) "Interrupted by $detectedContext" else "In $detectedContext"
+                    reason = "Overlay active: $screen"
                 )
             }
-            TrackingState.REELS_ACTIVE -> {
-                return handleReelsActive(signal, nodes)
+            InstagramScreen.INSTAGRAM_REELS -> {
+                unknownSinceMs = 0L
+                handleReelsScreen(signal, root, confidence)
             }
-            else -> return noOp("Idle context")
+            InstagramScreen.INSTAGRAM_UNKNOWN -> {
+                // Hold REEL_ACTIVE across transient buffering/loading frames (< 5s) to prevent pill flicker & false re-entry
+                if (currentState == TrackingState.REEL_ACTIVE) {
+                    if (unknownSinceMs == 0L) unknownSinceMs = signal.timestampMs
+                    if ((signal.timestampMs - unknownSinceMs) < 5_000L) {
+                        return StateTransitionResult(
+                            state = TrackingState.REEL_ACTIVE,
+                            screen = InstagramScreen.INSTAGRAM_UNKNOWN,
+                            screenConfidence = 0f,
+                            isNewReelTransition = false,
+                            isRejectedDuplicate = true,
+                            isRejectedNonReels = false,
+                            sessionStarted = false,
+                            sessionEnded = false,
+                            previousReelDurationMs = 0L,
+                            reason = "Transient unknown frame inside active Reels"
+                        )
+                    }
+                }
+                val wasInReels = currentState == TrackingState.REEL_ACTIVE || currentState == TrackingState.REELS_INTERRUPTED
+                val dwell = if (wasInReels && currentReelStartedAtMs > 0L) {
+                    (signal.timestampMs - currentReelStartedAtMs).coerceAtLeast(0L)
+                } else 0L
+                currentState = TrackingState.INSTAGRAM_NON_REELS
+                currentReelStartedAtMs = 0L
+                lastPagerIndex = -1
+                StateTransitionResult(
+                    state = currentState,
+                    screen = screen,
+                    screenConfidence = confidence,
+                    isNewReelTransition = false,
+                    isRejectedDuplicate = false,
+                    isRejectedNonReels = true,
+                    sessionStarted = false,
+                    sessionEnded = wasInReels,
+                    previousReelDurationMs = dwell,
+                    reason = "Non-Reels screen: $screen"
+                )
+            }
+            else -> {
+                unknownSinceMs = 0L
+                val wasInReels = currentState == TrackingState.REEL_ACTIVE || currentState == TrackingState.REELS_INTERRUPTED
+                val dwell = if (wasInReels && currentReelStartedAtMs > 0L) {
+                    (signal.timestampMs - currentReelStartedAtMs).coerceAtLeast(0L)
+                } else 0L
+                currentState = TrackingState.INSTAGRAM_NON_REELS
+                currentReelStartedAtMs = 0L
+                lastPagerIndex = -1
+                StateTransitionResult(
+                    state = currentState,
+                    screen = screen,
+                    screenConfidence = confidence,
+                    isNewReelTransition = false,
+                    isRejectedDuplicate = false,
+                    isRejectedNonReels = true,
+                    sessionStarted = false,
+                    sessionEnded = wasInReels,
+                    previousReelDurationMs = dwell,
+                    reason = "Non-Reels screen: $screen"
+                )
+            }
         }
     }
 
-    private fun handleReelsActive(
+    private fun handleReelsScreen(
         signal: AccessibilitySignal,
-        nodes: List<AccessibilityNodeSnapshot>
+        root: AccessibilityNodeSnapshot,
+        confidence: Float
     ): StateTransitionResult {
-        val wasOutsideReels = currentState != TrackingState.REELS_ACTIVE &&
-            currentState != TrackingState.OVERLAY_COMMENTS &&
-            currentState != TrackingState.OVERLAY_SHARE
+        val returningFromOverlay = currentState == TrackingState.REELS_INTERRUPTED
+        val enteringReelsFromOutside = currentState != TrackingState.REEL_ACTIVE && !returningFromOverlay
 
-        val returningFromOverlay = currentState == TrackingState.OVERLAY_COMMENTS ||
-            currentState == TrackingState.OVERLAY_SHARE
+        val meta = MetadataExtractor.extract(root)
+        val identityKey = buildStableIdentityKey(meta)
 
-        currentState = TrackingState.REELS_ACTIVE
+        if (enteringReelsFromOutside) {
+            if (identityKey != null && identityKey == lastReelIdentityKey && (signal.timestampMs - lastAcceptedTransitionAtMs) < 30_000L) {
+                currentState = TrackingState.REEL_ACTIVE
+                currentReelStartedAtMs = signal.timestampMs
+                if (signal.toIndex >= 0) lastPagerIndex = signal.toIndex
+                return StateTransitionResult(
+                    state = TrackingState.REEL_ACTIVE,
+                    screen = InstagramScreen.INSTAGRAM_REELS,
+                    screenConfidence = confidence,
+                    isNewReelTransition = false,
+                    isRejectedDuplicate = true,
+                    isRejectedNonReels = false,
+                    sessionStarted = true,
+                    sessionEnded = false,
+                    previousReelDurationMs = 0L,
+                    reason = "Returned to same Reel ($identityKey)"
+                )
+            }
 
-        val signatureHash = computeContentSignature(nodes)
-        val elapsedSinceLastTransition = signal.timestampMs - lastTransitionAtMs
-
-        if (wasOutsideReels) {
-            lastTransitionAtMs = signal.timestampMs
+            currentState = TrackingState.REEL_ACTIVE
+            lastAcceptedTransitionAtMs = signal.timestampMs
             currentReelStartedAtMs = signal.timestampMs
-            lastReelSignatureHash = signatureHash
+            if (identityKey != null) lastReelIdentityKey = identityKey
+            if (!meta.creatorUsername.isNullOrBlank()) lastReelCreator = meta.creatorUsername
             if (signal.toIndex >= 0) lastPagerIndex = signal.toIndex
+
             return StateTransitionResult(
-                state = TrackingState.REELS_ACTIVE,
+                state = TrackingState.REEL_ACTIVE,
+                screen = InstagramScreen.INSTAGRAM_REELS,
+                screenConfidence = confidence,
                 isNewReelTransition = true,
+                isRejectedDuplicate = false,
+                isRejectedNonReels = false,
                 sessionStarted = true,
                 sessionEnded = false,
                 previousReelDurationMs = 0L,
-                reason = "Entered Reels interface"
+                reason = "Entered Reels (first Reel)"
             )
         }
 
-        if (returningFromOverlay && (signatureHash == lastReelSignatureHash || signatureHash == 0)) {
-            return StateTransitionResult(
-                state = TrackingState.REELS_ACTIVE,
-                isNewReelTransition = false,
-                sessionStarted = false,
-                sessionEnded = false,
-                previousReelDurationMs = 0L,
-                reason = "Returned from overlay to same Reel"
-            )
+        currentState = TrackingState.REEL_ACTIVE
+
+        if (returningFromOverlay) {
+            if (identityKey == null || identityKey == lastReelIdentityKey) {
+                return StateTransitionResult(
+                    state = TrackingState.REEL_ACTIVE,
+                    screen = InstagramScreen.INSTAGRAM_REELS,
+                    screenConfidence = confidence,
+                    isNewReelTransition = false,
+                    isRejectedDuplicate = true,
+                    isRejectedNonReels = false,
+                    sessionStarted = false,
+                    sessionEnded = false,
+                    previousReelDurationMs = 0L,
+                    reason = "Returned from overlay to same Reel"
+                )
+            }
         }
 
         val isScrollEvent = signal.eventType == AccessibilitySignal.EVENT_VIEW_SCROLLED
-        val pagerIndexChanged = isScrollEvent && signal.toIndex >= 0 && signal.toIndex != lastPagerIndex
-        val signatureChanged = signatureHash != 0 && signatureHash != lastReelSignatureHash
-        val debouncePassed = elapsedSinceLastTransition >= config.minTransitionIntervalMs
+        val isClipsPagerScroll = isScrollEvent && (
+            signal.sourceViewId == "com.instagram.android:id/clips_viewer_view_pager" ||
+                signal.sourceViewId == null ||
+                signal.sourceViewId.contains("clips_viewer")
+            )
+        val elapsed = signal.timestampMs - lastAcceptedTransitionAtMs
+        val pagerIndexChanged = isClipsPagerScroll && signal.toIndex >= 0 && signal.toIndex != lastPagerIndex && elapsed >= 250L
+        // Instagram 457.x reports from=N to=N on recycled Reels ViewPager swipes:
+        val recycledPagerSwiped = isClipsPagerScroll && signal.sourceViewId == "com.instagram.android:id/clips_viewer_view_pager" && elapsed >= 650L
 
-        if (debouncePassed && (pagerIndexChanged || signatureChanged)) {
+        // Count ONLY confirmed ViewPager scroll transitions inside REEL_ACTIVE (never delayed 2048 metadata loads!)
+        if (pagerIndexChanged || recycledPagerSwiped) {
             val dwell = if (currentReelStartedAtMs > 0L) {
                 (signal.timestampMs - currentReelStartedAtMs).coerceAtLeast(0L)
             } else 0L
-            lastTransitionAtMs = signal.timestampMs
+            lastAcceptedTransitionAtMs = signal.timestampMs
             currentReelStartedAtMs = signal.timestampMs
-            if (signatureHash != 0) lastReelSignatureHash = signatureHash
+            if (identityKey != null) lastReelIdentityKey = identityKey
+            if (!meta.creatorUsername.isNullOrBlank()) lastReelCreator = meta.creatorUsername
             if (signal.toIndex >= 0) lastPagerIndex = signal.toIndex
+
             return StateTransitionResult(
-                state = TrackingState.REELS_ACTIVE,
+                state = TrackingState.REEL_ACTIVE,
+                screen = InstagramScreen.INSTAGRAM_REELS,
+                screenConfidence = confidence,
                 isNewReelTransition = true,
+                isRejectedDuplicate = false,
+                isRejectedNonReels = false,
                 sessionStarted = false,
                 sessionEnded = false,
                 previousReelDurationMs = dwell,
-                reason = if (pagerIndexChanged) "Pager scroll to index ${signal.toIndex}" else "Content signature changed"
+                reason = if (pagerIndexChanged) "Reels pager scrolled to index ${signal.toIndex}" else "Reels pager scrolled (index ${signal.toIndex})"
             )
         }
 
-        return noOp("Duplicate or sub-threshold event filtered")
+        if (identityKey != null) {
+            lastReelIdentityKey = identityKey
+        }
+        if (!meta.creatorUsername.isNullOrBlank()) {
+            lastReelCreator = meta.creatorUsername
+        }
+        return StateTransitionResult(
+            state = TrackingState.REEL_ACTIVE,
+            screen = InstagramScreen.INSTAGRAM_REELS,
+            screenConfidence = confidence,
+            isNewReelTransition = false,
+            isRejectedDuplicate = true,
+            isRejectedNonReels = false,
+            sessionStarted = false,
+            sessionEnded = false,
+            previousReelDurationMs = 0L,
+            reason = "Duplicate/non-transition event filtered"
+        )
     }
 
     private fun leaveInstagramIfActive(timestampMs: Long, reason: String): StateTransitionResult {
-        if (currentState == TrackingState.IDLE || currentState == TrackingState.PAUSED) {
+        if (currentState == TrackingState.OUTSIDE_INSTAGRAM || currentState == TrackingState.TRACKING_PAUSED) {
             return noOp(reason)
         }
-        val dwell = if (currentReelStartedAtMs > 0L) {
+        val wasInReels = currentState == TrackingState.REEL_ACTIVE || currentState == TrackingState.REELS_INTERRUPTED
+        val dwell = if (wasInReels && currentReelStartedAtMs > 0L) {
             (timestampMs - currentReelStartedAtMs).coerceAtLeast(0L)
         } else 0L
-        currentState = TrackingState.IDLE
+        currentState = TrackingState.OUTSIDE_INSTAGRAM
         currentReelStartedAtMs = 0L
-        lastReelSignatureHash = 0
         lastPagerIndex = -1
         return StateTransitionResult(
-            state = TrackingState.IDLE,
+            state = TrackingState.OUTSIDE_INSTAGRAM,
+            screen = InstagramScreen.OUTSIDE_INSTAGRAM,
+            screenConfidence = 1.0f,
             isNewReelTransition = false,
+            isRejectedDuplicate = false,
+            isRejectedNonReels = true,
             sessionStarted = false,
-            sessionEnded = true,
+            sessionEnded = wasInReels,
             previousReelDurationMs = dwell,
             reason = reason
         )
     }
 
-    internal fun classifyContext(nodes: List<AccessibilityNodeSnapshot>): TrackingState {
-        val allLowerText = nodes.mapNotNull {
+    internal fun classifyScreen(
+        nodes: List<AccessibilityNodeSnapshot>,
+        sourceViewId: String? = null
+    ): Pair<InstagramScreen, Float> {
+        // Only inspect nodes actually visible to the user so hidden pre-inflated sheets/tabs never hijack classification
+        val visibleNodes = nodes.filter { it.isVisibleToUser }.ifEmpty { nodes }
+        val ids = visibleNodes.mapNotNull { it.viewIdResourceName?.lowercase() }
+        val texts = visibleNodes.mapNotNull {
             listOfNotNull(it.text, it.contentDescription).joinToString(" ").lowercase().takeIf { s -> s.isNotBlank() }
         }
 
-        // Comment sheet is open ONLY when an editable comment box or sheet-specific prompt is present
-        val hasCommentSheet = nodes.any {
-            val txt = listOfNotNull(it.text, it.contentDescription).joinToString(" ").lowercase()
-            (it.isEditable && txt.contains("comment")) ||
-                config.commentSheetIndicators.any { ind -> txt.contains(ind) }
-        }
-        if (hasCommentSheet) {
-            return TrackingState.OVERLAY_COMMENTS
-        }
-
-        if (allLowerText.any { txt -> config.shareSheetIndicators.any { txt.contains(it) } }) {
-            return TrackingState.OVERLAY_SHARE
-        }
-        if (allLowerText.any { txt -> config.directMessageIndicators.any { txt.contains(it) } }) {
-            return TrackingState.DIRECT_MESSAGES
-        }
-
-        val hasCalibratedReelsId = config.calibratedReelsContainerIds.isNotEmpty() &&
-            nodes.any { it.viewIdResourceName in config.calibratedReelsContainerIds }
-
-        val hasFullScreenPager = nodes.any {
-            val cls = it.className.orEmpty()
-            (cls.contains("ViewPager") || cls.contains("RecyclerView")) &&
-                it.isScrollable &&
-                it.isFullScreenBounds
-        }
-
-        val actionHits = config.reelsActionContentDescriptions.count { keyword ->
-            allLowerText.any { it.contains(keyword) }
-        }
-
-        val hasReelsTabSelectedOrAudio = allLowerText.any {
-            it.contains("original audio") || it.contains("reel by ") || it.contains("reels")
-        }
-
-        val profileHits = config.profileIndicators.count { keyword ->
-            allLowerText.any { it == keyword || it.startsWith("$keyword ") }
-        }
-
-        if (profileHits >= 3 && !hasFullScreenPager) {
-            return TrackingState.CREATOR_PROFILE
-        }
-
-        if (hasCalibratedReelsId ||
-            (hasFullScreenPager && actionHits >= 2) ||
-            (actionHits >= 3 && hasReelsTabSelectedOrAudio) ||
-            actionHits >= 4
+        // 1. Direct Messages / Conversations (exclude direct_share_button & unselected direct_tab!)
+        if (ids.any {
+                it.contains("direct_inbox") ||
+                    it.contains("direct_thread") ||
+                    it.contains("direct_recycler") ||
+                    it.contains("message_thread") ||
+                    it.contains("row_thread")
+            }
         ) {
-            return TrackingState.REELS_ACTIVE
+            val isConversation = visibleNodes.any { it.isEditable && (it.text?.contains("message", ignoreCase = true) == true || it.viewIdResourceName?.contains("row_thread_composer") == true) }
+            return (if (isConversation) InstagramScreen.INSTAGRAM_CONVERSATION else InstagramScreen.INSTAGRAM_DIRECT_MESSAGES) to 0.95f
+        }
+        if (visibleNodes.any { it.viewIdResourceName == "com.instagram.android:id/direct_tab" && it.isSelected }) {
+            return InstagramScreen.INSTAGRAM_DIRECT_MESSAGES to 0.95f
+        }
+        if (texts.any { txt -> config.directMessageIndicators.any { txt.contains(it) } } ||
+            texts.any { it.contains("ask meta ai or search") || it.contains("your note") }
+        ) {
+            return InstagramScreen.INSTAGRAM_DIRECT_MESSAGES to 0.85f
         }
 
-        return TrackingState.INSTAGRAM_OTHER
+        // 2. Comments & Share overlays (require multiple/explicit visible sheet signals)
+        if (visibleNodes.any {
+                val txt = listOfNotNull(it.text, it.contentDescription).joinToString(" ").lowercase()
+                (it.isEditable && txt.contains("comment")) || config.commentSheetIndicators.any { ind -> txt.contains(ind) }
+            }
+        ) {
+            return InstagramScreen.INSTAGRAM_COMMENTS to 0.90f
+        }
+        val shareSheetHits = config.shareSheetIndicators.count { ind -> texts.any { it.contains(ind) } }
+        if (shareSheetHits >= 2 || texts.any { it == "copy link" || it == "add to story" }) {
+            return InstagramScreen.INSTAGRAM_SHARE_SHEET to 0.90f
+        }
+
+        // 3. Dedicated Reels interface (source ID OR visible Reels containers OR clips_tab selected)
+        val isClipsSource = sourceViewId?.contains("clips_viewer") == true ||
+            sourceViewId?.contains("clips_item") == true ||
+            sourceViewId == "com.instagram.android:id/scrubber"
+        val hasReelsContainer = ids.any {
+            it == "com.instagram.android:id/clips_viewer_view_pager" ||
+                it == "com.instagram.android:id/clips_item_overlay_component" ||
+                it == "com.instagram.android:id/clips_media_component" ||
+                it == "com.instagram.android:id/clips_video_container" ||
+                it == "com.instagram.android:id/clips_author_username" ||
+                it == "com.instagram.android:id/clips_ufi_component" ||
+                it == "com.instagram.android:id/scrubber" ||
+                it == "com.instagram.android:id/root_clips_layout"
+        }
+        val clipsTabSelected = visibleNodes.any { it.viewIdResourceName == "com.instagram.android:id/clips_tab" && it.isSelected }
+        if (isClipsSource || hasReelsContainer || clipsTabSelected) {
+            val conf = if (hasReelsContainer) 0.95f else 0.85f
+            return InstagramScreen.INSTAGRAM_REELS to conf
+        }
+
+        // 4. Stories
+        if (ids.any { it.contains("reel_viewer_") } || texts.any { it == "send message" }) {
+            return InstagramScreen.INSTAGRAM_STORIES to 0.90f
+        }
+
+        // 5. Home Feed (normal posts)
+        if (visibleNodes.any { it.viewIdResourceName == "com.instagram.android:id/feed_tab" && it.isSelected } ||
+            ids.any { it.contains("row_feed_") || it.contains("feed_header") }
+        ) {
+            return InstagramScreen.INSTAGRAM_HOME_FEED to 0.95f
+        }
+
+        // 6. Explore / Search
+        if (visibleNodes.any { it.viewIdResourceName == "com.instagram.android:id/search_tab" && it.isSelected } ||
+            ids.any { it.contains("action_bar_search_edit_text") }
+        ) {
+            return InstagramScreen.INSTAGRAM_EXPLORE to 0.90f
+        }
+
+        // 7. Profile
+        if (visibleNodes.any { it.viewIdResourceName == "com.instagram.android:id/profile_tab" && it.isSelected } ||
+            config.profileIndicators.count { kw -> texts.any { it == kw || it.startsWith("$kw ") } } >= 3
+        ) {
+            return InstagramScreen.INSTAGRAM_PROFILE to 0.90f
+        }
+
+        // 8. Settings
+        if (texts.any { it.contains("settings and activity") || it.contains("account center") }) {
+            return InstagramScreen.INSTAGRAM_SETTINGS to 0.85f
+        }
+
+        return InstagramScreen.INSTAGRAM_UNKNOWN to 0f
     }
 
-    private fun computeContentSignature(nodes: List<AccessibilityNodeSnapshot>): Int {
-        val stableTokens = nodes.mapNotNull { node ->
-            val t = node.text?.trim().orEmpty()
-            val d = node.contentDescription?.trim().orEmpty()
-            when {
-                t.startsWith("@") -> "U:$t"
-                d.contains("reel by ", ignoreCase = true) -> "RB:$d"
-                d.contains("profile picture of ", ignoreCase = true) -> "PP:$d"
-                t.length in 10..180 && !t.all { it.isDigit() } -> "T:${t.take(64)}"
-                d.contains("audio", ignoreCase = true) -> "A:$d"
-                else -> null
-            }
-        }
-        return if (stableTokens.isEmpty()) 0 else stableTokens.distinct().sorted().hashCode()
+    private fun buildStableIdentityKey(meta: com.reelwrapped.app.domain.model.ReelMetadataSnapshot): String? {
+        val c = meta.creatorUsername?.trim()?.lowercase().orEmpty()
+        val a = listOfNotNull(meta.audioTitle, meta.audioArtist).joinToString(" ").trim().lowercase()
+        val cap = meta.caption?.trim()?.lowercase()?.take(60).orEmpty()
+        if (c.isBlank() && a.isBlank() && cap.isBlank()) return null
+        return "$c|$a|$cap"
     }
 
     private fun noOp(reason: String) = StateTransitionResult(
         state = currentState,
+        screen = currentScreen,
+        screenConfidence = 0f,
         isNewReelTransition = false,
+        isRejectedDuplicate = false,
+        isRejectedNonReels = false,
         sessionStarted = false,
         sessionEnded = false,
         previousReelDurationMs = 0L,
