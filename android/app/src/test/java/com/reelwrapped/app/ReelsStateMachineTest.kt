@@ -226,5 +226,31 @@ class ReelsStateMachineTest {
         )
         assertThat(transientUnknown.state).isEqualTo(TrackingState.REEL_ACTIVE)
         assertThat(transientUnknown.isNewReelTransition).isFalse()
+
+        // 11. Scroll during transient null root inside REEL_ACTIVE MUST still count (+1)
+        val scrollNullRoot = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                timestampMs = 95_000L,
+                sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                rootNode = null
+            )
+        )
+        assertThat(scrollNullRoot.isNewReelTransition).isTrue()
+        assertThat(scrollNullRoot.previousReelDurationMs).isEqualTo(4_000L)
+
+        // 12. Scroll across transient unknown frame with ViewPager class MUST still count (+1)
+        val scrollUnknownFrame = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                timestampMs = 96_000L,
+                sourceClassName = "androidx.viewpager2.widget.ViewPager2",
+                toIndex = 3,
+                rootNode = AccessibilityNodeSnapshot(text = "Buffering")
+            )
+        )
+        assertThat(scrollUnknownFrame.isNewReelTransition).isTrue()
     }
 }

@@ -23,11 +23,14 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.reelwrapped.app.MainActivity
 import com.reelwrapped.app.data.local.CounterSize
+import com.reelwrapped.app.data.local.InstagramProfileEntity
 import com.reelwrapped.app.data.local.OverlayTheme
+import com.reelwrapped.app.tracking.AccountAttributionStatus
 import com.reelwrapped.app.tracking.InstagramScreen
 import com.reelwrapped.app.tracking.LiveTrackingStatus
 import com.reelwrapped.app.tracking.TrackingState
@@ -132,6 +135,7 @@ class ScrollIslandController(
     private val context: Context,
     private val onTogglePause: () -> Unit,
     private val onToggleBubble: () -> Unit,
+    private val onSwitchProfile: (String?) -> Unit,
     private val onPositionSaved: (Int, Int) -> Unit,
     private val onStatusChanged: (String, Boolean) -> Unit,
     private val onError: (String) -> Unit
@@ -148,6 +152,7 @@ class ScrollIslandController(
 
     // Compact & Bubble widgets
     private var compactRow: LinearLayout? = null
+    private var avatarBadgeView: TextView? = null
     private var symbolView: ScrollIslandSymbolView? = null
     private var countView: TextView? = null
     private var plusOneView: TextView? = null
@@ -161,11 +166,15 @@ class ScrollIslandController(
     private var expandedHeaderView: TextView? = null
     private var expandedMetricsView: TextView? = null
     private var expandedStatusView: TextView? = null
+    private var expandedSwitchRow: LinearLayout? = null
     private var expandedPauseBtn: TextView? = null
     private var expandedBubbleBtn: TextView? = null
 
     private var viewState: IslandViewState = IslandViewState.COMPACT
     private var lastRenderedCount: Int = -1
+    private var lastRenderedProfileId: String? = null
+    private var hasInitializedProfile: Boolean = false
+    private var lastSwitchChipsSignature: String = ""
     private var lastAppliedTheme: OverlayTheme? = null
     private var lastAppliedSize: CounterSize? = null
     private var snapAnimator: ValueAnimator? = null
@@ -208,6 +217,17 @@ class ScrollIslandController(
                 gravity = Gravity.CENTER_VERTICAL
             }
 
+            val avatarBadge = TextView(context).apply {
+                text = "?"
+                textSize = 10f
+                gravity = Gravity.CENTER
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#0D0D10"))
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+                    marginEnd = dp(6)
+                }
+            }
+
             val symbol = ScrollIslandSymbolView(context).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
             }
@@ -248,6 +268,7 @@ class ScrollIslandController(
                 }
             }
 
+            compact.addView(avatarBadge)
             compact.addView(symbol)
             compact.addView(count)
             compact.addView(plusOne)
@@ -295,6 +316,15 @@ class ScrollIslandController(
                 setPadding(0, 0, 0, dp(8))
             }
 
+            val switchScroll = HorizontalScrollView(context).apply {
+                isHorizontalScrollBarEnabled = false
+                setPadding(0, 0, 0, dp(8))
+            }
+            val switchRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            switchScroll.addView(switchRow)
+
             val actionsRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
@@ -318,6 +348,7 @@ class ScrollIslandController(
             expanded.addView(expTop)
             expanded.addView(expMetrics)
             expanded.addView(expStatus)
+            expanded.addView(switchScroll)
             expanded.addView(actionsRow)
 
             root.addView(compact)
@@ -341,6 +372,7 @@ class ScrollIslandController(
             rootContainer = root
             layoutParams = params
             compactRow = compact
+            avatarBadgeView = avatarBadge
             symbolView = symbol
             countView = count
             plusOneView = plusOne
@@ -352,6 +384,7 @@ class ScrollIslandController(
             expandedHeaderView = expHeader
             expandedMetricsView = expMetrics
             expandedStatusView = expStatus
+            expandedSwitchRow = switchRow
             expandedPauseBtn = pauseBtn
             expandedBubbleBtn = bubbleBtn
 
@@ -513,10 +546,46 @@ class ScrollIslandController(
         val activeSecs = if (sessionSecs > 0L) sessionSecs else todaySecs
         val timeLabel = if (activeSecs >= 60L) "${activeSecs / 60L}m" else "${activeSecs}s"
 
-        if (lastRenderedCount in 0 until count) {
+        val activeProfile = status.attribution.activeProfileId?.let { id ->
+            status.profiles.firstOrNull { it.id == id }
+        }
+        val currentProfileId = activeProfile?.id
+        val accountChanged = hasInitializedProfile && lastRenderedProfileId != currentProfileId
+        lastRenderedProfileId = currentProfileId
+        hasInitializedProfile = true
+
+        if (accountChanged) {
+            // Animate avatar switch cleanly without generating fake Reel count increments
+            avatarBadgeView?.let { badge ->
+                if (ValueAnimator.areAnimatorsEnabled()) {
+                    badge.scaleX = 0.72f
+                    badge.scaleY = 0.72f
+                    badge.animate().scaleX(1f).scaleY(1f).setDuration(240L).start()
+                }
+            }
+        } else if (lastRenderedCount in 0 until count) {
             animateCountIncrement(status, count)
         }
         lastRenderedCount = count
+
+        val isUncertainOrUnassigned = activeProfile == null ||
+            status.attribution.status == AccountAttributionStatus.IDENTITY_UNKNOWN ||
+            status.attribution.status == AccountAttributionStatus.CONFIRMATION_REQUIRED ||
+            status.attribution.status == AccountAttributionStatus.UNASSIGNED
+        val initialChar = activeProfile?.username?.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
+        val avatarBgHex = when {
+            activeProfile != null -> activeProfile.avatarColourHex
+            status.attribution.status == AccountAttributionStatus.IDENTITY_UNKNOWN ||
+                status.attribution.status == AccountAttributionStatus.CONFIRMATION_REQUIRED -> "#FB923C"
+            else -> "#92929F"
+        }
+        avatarBadgeView?.apply {
+            text = initialChar
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(runCatching { Color.parseColor(avatarBgHex) }.getOrDefault(Color.parseColor("#A78BFA")))
+            }
+        }
 
         countView?.text = if (viewState == IslandViewState.BUBBLE) "$count" else "$count Reels"
         timerView?.text = "· $timeLabel"
@@ -525,6 +594,8 @@ class ScrollIslandController(
         val dotColor = when {
             status.diagnostics.lastRuntimeError != "None" -> Color.parseColor("#EF4444")
             status.isPaused -> Color.parseColor("#FB923C")
+            status.attribution.status == AccountAttributionStatus.IDENTITY_UNKNOWN ||
+                status.attribution.status == AccountAttributionStatus.CONFIRMATION_REQUIRED -> Color.parseColor("#FB923C")
             status.detectedScreen == InstagramScreen.INSTAGRAM_REELS && status.trackingState == TrackingState.REEL_ACTIVE -> Color.parseColor("#4ADE80")
             else -> Color.parseColor("#92929F")
         }
@@ -533,17 +604,86 @@ class ScrollIslandController(
             setColor(dotColor)
         }
 
+        val profileTitle = if (activeProfile != null) {
+            "@${activeProfile.username} · ${status.attribution.shortBadge()}"
+        } else {
+            "Unassigned · ${status.attribution.shortBadge()}"
+        }
+        expandedHeaderView?.text = profileTitle
         expandedMetricsView?.text = "$count Reels today · $timeLabel session"
         val statusText = when {
             status.testOverlayEnabled -> "Test Mode (Overlay Verification)"
             status.isPaused -> "Tracking paused"
+            isUncertainOrUnassigned -> "Account unknown · Counting separately as unassigned"
             status.detectedScreen == InstagramScreen.INSTAGRAM_REELS -> "Tracking active · ${status.lastDetectedSummary}"
             else -> "Waiting for Reels"
         }
         expandedStatusView?.text = statusText
         expandedPauseBtn?.text = if (status.isPaused) "Resume" else "Pause"
 
+        bindQuickSwitcher(status.profiles, currentProfileId)
         updatePanelVisibility(animate = false)
+    }
+
+    private fun bindQuickSwitcher(profiles: List<InstagramProfileEntity>, activeId: String?) {
+        val row = expandedSwitchRow ?: return
+        val sig = "$activeId|${profiles.joinToString(",") { "${it.id}:${it.username}" }}"
+        if (sig == lastSwitchChipsSignature) return
+        lastSwitchChipsSignature = sig
+
+        row.removeAllViews()
+        row.addView(
+            createSwitchChip(
+                label = "Unassigned",
+                selected = activeId == null,
+                onClick = { onSwitchProfile(null) }
+            )
+        )
+        profiles.forEach { profile ->
+            row.addView(
+                createSwitchChip(
+                    label = "@${profile.username}",
+                    selected = profile.id == activeId,
+                    onClick = { onSwitchProfile(profile.id) }
+                )
+            )
+        }
+        row.addView(
+            createSwitchChip(
+                label = "+ Add",
+                selected = false,
+                onClick = {
+                    val intent = Intent(context, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        putExtra(MainActivity.EXTRA_OPEN_LINK_PROFILE, true)
+                    }
+                    context.startActivity(intent)
+                    viewState = IslandViewState.COMPACT
+                    updatePanelVisibility()
+                }
+            )
+        )
+    }
+
+    private fun createSwitchChip(label: String, selected: Boolean, onClick: () -> Unit): TextView {
+        return TextView(context).apply {
+            text = label
+            textSize = 10f
+            setTypeface(typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
+            setTextColor(Color.parseColor(if (selected) "#0D0D10" else "#F5F5F7"))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                marginEnd = dp(6)
+            }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (selected) "#A78BFA" else "#1D1D26"))
+                cornerRadius = 20f
+            }
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun animateCountIncrement(status: LiveTrackingStatus, newCount: Int) {
@@ -631,6 +771,9 @@ class ScrollIslandController(
         rootContainer = null
         layoutParams = null
         lastRenderedCount = -1
+        lastRenderedProfileId = null
+        hasInitializedProfile = false
+        lastSwitchChipsSignature = ""
         lastAppliedTheme = null
         lastAppliedSize = null
         onStatusChanged("DETACHED", requestedVisible)

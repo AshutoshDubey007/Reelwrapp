@@ -34,17 +34,42 @@ class CloudSyncWorker(
             applicationContext,
             ReelWrappedDatabase::class.java,
             "reelwrapped_poc.db"
+        ).addMigrations(
+            ReelWrappedDatabase.MIGRATION_2_3,
+            ReelWrappedDatabase.MIGRATION_3_4
         ).build()
 
         return try {
+            val profiles = db.instagramProfileDao().getActiveProfiles()
             val reels = db.recognizedReelDao().getRecentReels()
             val payload = JSONObject().apply {
                 put("deviceKey", deviceKey)
                 put("deviceModel", Build.MODEL)
                 put("androidSdk", Build.VERSION.SDK_INT)
+                put("profiles", JSONArray().apply {
+                    profiles.forEach { p ->
+                        put(JSONObject().apply {
+                            put("id", p.id)
+                            put("username", p.username)
+                            put("displayName", p.displayName)
+                            put("avatarColour", p.avatarColourHex)
+                            put("identificationMethod", p.identificationMethod)
+                            if (p.igAccountId != null) put("igAccountId", p.igAccountId)
+                            if (p.oauthProvider != null) put("oauthProvider", p.oauthProvider)
+                            if (p.oauthConnectedAtMs != null) put("oauthConnectedAtMs", p.oauthConnectedAtMs)
+                            put("isPreferred", p.isPreferred)
+                            put("createdAtMs", p.createdAtMs)
+                            put("updatedAtMs", p.updatedAtMs)
+                            if (p.lastConfirmedAtMs != null) put("lastConfirmedAtMs", p.lastConfirmedAtMs)
+                            if (p.archivedAtMs != null) put("archivedAtMs", p.archivedAtMs)
+                        })
+                    }
+                })
                 put("reels", JSONArray().apply {
                     reels.forEach { r ->
                         put(JSONObject().apply {
+                            put("profileId", r.profileId)
+                            put("dataQualityFlag", r.dataQualityFlag)
                             put("contentFingerprint", r.contentFingerprint)
                             put("officialReelId", r.officialReelId)
                             put("creatorUsername", r.creatorUsername)

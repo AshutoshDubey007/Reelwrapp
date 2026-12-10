@@ -49,23 +49,33 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.reelwrapped.app.analytics.WrappedPeriod
 import com.reelwrapped.app.analytics.WrappedRecapSummary
+import com.reelwrapped.app.data.local.InstagramProfileEntity
+import com.reelwrapped.app.ui.AnalyticsScope
 import com.reelwrapped.app.ui.theme.RWColors
 import com.reelwrapped.app.ui.theme.RWSpacing
 import kotlinx.coroutines.delay
 
 @Composable
 fun WrappedScreen(
+    profiles: List<InstagramProfileEntity>,
+    analyticsScope: AnalyticsScope,
+    onSelectAnalyticsScope: (AnalyticsScope) -> Unit,
+    wrappedPeriod: WrappedPeriod,
+    onSelectWrappedPeriod: (WrappedPeriod) -> Unit,
+    excludeUsernamesByDefault: Boolean,
     recap: WrappedRecapSummary,
-    onSharePng: (Boolean) -> Unit,
-    onShareMp4: (Boolean) -> Unit,
+    onSharePng: (includeCreator: Boolean, includeAccountUsername: Boolean) -> Unit,
+    onShareMp4: (includeCreator: Boolean, includeAccountUsername: Boolean) -> Unit,
     onExportJson: () -> Unit
 ) {
     val haptic = LocalHapticFeedback.current
     val slideCount = 6
     var currentSlide by remember { mutableIntStateOf(0) }
     var isPlaying by remember { mutableStateOf(false) }
-    var includeCreator by remember { mutableStateOf(true) }
+    var includeCreator by remember(excludeUsernamesByDefault) { mutableStateOf(!excludeUsernamesByDefault) }
+    var includeAccountUsername by remember(excludeUsernamesByDefault) { mutableStateOf(!excludeUsernamesByDefault) }
 
     val themeAccent = when (recap.topGenre) {
         "GAMING" -> Color(0xFF38BDF8)
@@ -90,8 +100,29 @@ fun WrappedScreen(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = RWSpacing.md, vertical = RWSpacing.sm),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        AnalyticsScopeFilterBar(
+            profiles = profiles,
+            selectedScope = analyticsScope,
+            onSelectScope = onSelectAnalyticsScope
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            WrappedPeriod.entries.forEach { period ->
+                val selected = period == wrappedPeriod
+                Text(
+                    text = period.label,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (selected) Color(0xFF0D0D10) else RWColors.TextSecondary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(if (selected) RWColors.Secondary else RWColors.Surface)
+                        .clickable { onSelectWrappedPeriod(period) }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
         // 9:16 Immersive Story Frame
         Box(
             modifier = Modifier
@@ -270,27 +301,38 @@ fun WrappedScreen(
                             subline = "Coverage: Creator ${recap.coverage.creatorCoveragePercent}% · Caption ${recap.coverage.captionCoveragePercent}% · Genre ${recap.coverage.genreCoveragePercent}%",
                             accent = RWColors.Primary
                         )
-                        else -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        else -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text("SHARE YOUR WRAPPED", style = MaterialTheme.typography.labelSmall, color = themeAccent)
-                            Text("Ready to Post", style = MaterialTheme.typography.headlineMedium)
+                            Text(
+                                text = recap.accountLabel?.let { "$it · ${wrappedPeriod.label}" } ?: "Ready to Post",
+                                style = MaterialTheme.typography.headlineMedium
+                            )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("Include @creator handle", fontSize = 14.sp, color = RWColors.TextPrimary)
+                                Text("Include @username on card", fontSize = 13.sp, color = RWColors.TextPrimary)
+                                Switch(checked = includeAccountUsername, onCheckedChange = { includeAccountUsername = it })
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("Include @creator handle", fontSize = 13.sp, color = RWColors.TextPrimary)
                                 Switch(checked = includeCreator, onCheckedChange = { includeCreator = it })
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Button(
-                                    onClick = { onSharePng(includeCreator) },
+                                    onClick = { onSharePng(includeCreator, includeAccountUsername) },
                                     modifier = Modifier.weight(1f),
                                     colors = ButtonDefaults.buttonColors(containerColor = RWColors.Secondary)
                                 ) {
                                     Text("Share PNG")
                                 }
                                 Button(
-                                    onClick = { onShareMp4(includeCreator) },
+                                    onClick = { onShareMp4(includeCreator, includeAccountUsername) },
                                     modifier = Modifier.weight(1f),
                                     colors = ButtonDefaults.buttonColors(containerColor = RWColors.Primary, contentColor = Color(0xFF0D0D10))
                                 ) {

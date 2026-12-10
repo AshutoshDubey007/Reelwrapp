@@ -16,16 +16,20 @@ object DataExportHelper {
     fun exportReelsToJsonUri(
         context: Context,
         reels: List<RecognizedReelEntity>,
-        recap: WrappedRecapSummary
+        recap: WrappedRecapSummary,
+        accountScopeLabel: String = "All Accounts"
     ): Uri {
         val root = JSONObject().apply {
             put("exportedAtMs", System.currentTimeMillis())
+            put("accountScope", accountScopeLabel)
             put("trackedDateRange", recap.trackedDateRange)
             put("totalTransitions", recap.totalTransitions)
             put("reelPersonality", recap.reelPersonality)
             put("reels", JSONArray().apply {
                 reels.forEach { r ->
                     put(JSONObject().apply {
+                        put("profileId", r.profileId)
+                        put("dataQualityFlag", r.dataQualityFlag)
                         put("contentFingerprint", r.contentFingerprint)
                         put("officialReelId", r.officialReelId)
                         put("creatorUsername", r.creatorUsername)

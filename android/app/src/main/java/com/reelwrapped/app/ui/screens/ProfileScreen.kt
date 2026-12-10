@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import com.reelwrapped.app.BuildConfig
 import com.reelwrapped.app.data.local.AccessibilityLogEntity
 import com.reelwrapped.app.data.local.CounterSize
+import com.reelwrapped.app.data.local.InstagramProfileEntity
 import com.reelwrapped.app.domain.model.CounterMode
 import com.reelwrapped.app.tracking.LiveTrackingStatus
 import com.reelwrapped.app.ui.theme.RWColors
@@ -55,14 +56,29 @@ import com.reelwrapped.app.ui.theme.RWSpacing
 fun ProfileScreen(
     status: LiveTrackingStatus,
     logs: List<AccessibilityLogEntity>,
+    importStatusMessage: String?,
     onOpenOnboarding: () -> Unit,
+    onOpenLinkProfile: (InstagramProfileEntity?) -> Unit,
+    onDetectInInstagram: () -> Unit,
+    onSelectTrackingProfile: (String?) -> Unit,
+    onConnectMetaUnifiedLogin: () -> Unit = {},
+    onDisconnectMetaProfile: (String) -> Unit = {},
+    onSaveSupabaseConfig: (String, String) -> Unit = { _, _ -> },
+    onSignInWithGoogle: () -> Unit = {},
+    onSignOutGoogle: () -> Unit = {},
+    onDeleteProfile: (String, Boolean) -> Unit,
+    onDeleteProfileStatsOnly: (String) -> Unit,
+    onPickInstagramExport: () -> Unit,
+    onDeleteImportedData: () -> Unit,
+    onSetLocalOnlyMode: (Boolean) -> Unit,
+    onSetExcludeUsernamesOnShare: (Boolean) -> Unit,
     onOpenAccessibilitySettings: () -> Unit,
-    onOpenOverlaySettings: () -> Unit,
     onRequestNotifications: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onStartTracking: () -> Unit,
     onStopTracking: () -> Unit,
     onTogglePause: () -> Unit,
+    onSetFloatingCounter: (Boolean) -> Unit,
     onSetCounterMode: (CounterMode) -> Unit,
     onSetCounterSize: (CounterSize) -> Unit,
     onSetPillOpacity: (Int) -> Unit,
@@ -104,7 +120,206 @@ fun ProfileScreen(
         item {
             Spacer(Modifier.height(RWSpacing.sm))
             Text("Profile & Settings", style = MaterialTheme.typography.headlineMedium)
-            Text("Local-only privacy mode · v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                text = "${if (status.localOnlyMode) "Local-only privacy mode" else "Cloud sync enabled"} · v${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.bodyMedium
+            )
+        }
+
+        // Linked Instagram Profiles
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("LINKED INSTAGRAM PROFILES", style = MaterialTheme.typography.labelSmall, color = RWColors.Primary)
+                Text(
+                    text = "+ Add Profile",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = RWColors.Primary,
+                    modifier = Modifier.clickable { onOpenLinkProfile(null) }
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "User-confirmed profiles were observed on your own Instagram Profile tab and confirmed by you. External profiles and Reel creators are rejected.",
+                fontSize = 11.sp,
+                color = RWColors.TextSecondary
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onConnectMetaUnifiedLogin,
+                    enabled = status.supabaseUrl.startsWith("https://") && !status.metaOAuthBusy,
+                    modifier = Modifier.weight(1f),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = RWColors.Primary,
+                        contentColor = Color(0xFF0D0D10)
+                    )
+                ) {
+                    Text(if (status.metaOAuthBusy) "Connecting..." else "Meta Unified Login", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = onDetectInInstagram,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Detect on Device", fontSize = 12.sp, color = RWColors.Primary)
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            if (status.profiles.isEmpty()) {
+                OutlinedButton(
+                    onClick = { onOpenLinkProfile(null) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Manually Link Instagram Handle", color = RWColors.TextPrimary)
+                }
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    status.profiles.forEach { profile ->
+                        val isActive = status.attribution.activeProfileId == profile.id
+                        val isMetaVerified = profile.oauthProvider == "META_UNIFIED_LOGIN"
+                        val isUserConfirmed = profile.identificationMethod == "USER_CONFIRMED_SELF_PROFILE" ||
+                            profile.identificationMethod == "DEVICE_SELF_VERIFIED"
+                        val avatarCol = runCatching { Color(android.graphics.Color.parseColor(profile.avatarColourHex)) }.getOrDefault(RWColors.Primary)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(RWColors.Surface)
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(avatarCol),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = profile.username.firstOrNull()?.uppercaseChar()?.toString() ?: "?",
+                                        fontWeight = FontWeight.Black,
+                                        color = Color(0xFF0D0D10)
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "${profile.displayName} (@${profile.username})",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        color = RWColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = buildString {
+                                            append(
+                                                when {
+                                                    isMetaVerified -> "Meta Unified Login (Business/Creator ID: ${profile.igAccountId ?: "-"})"
+                                                    isUserConfirmed -> "User-confirmed profile"
+                                                    else -> "Manually selected (unconfirmed)"
+                                                }
+                                            )
+                                            if (isActive) append(" · Tracking now")
+                                            if (profile.isPreferred) append(" · Preferred")
+                                        },
+                                        fontSize = 11.sp,
+                                        color = if (isMetaVerified || isUserConfirmed) RWColors.Success else RWColors.Accent
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (!isActive) {
+                                    OutlinedButton(onClick = { onSelectTrackingProfile(profile.id) }) {
+                                        Text("Track", fontSize = 12.sp, color = RWColors.Primary)
+                                    }
+                                }
+                                if (isMetaVerified) {
+                                    OutlinedButton(onClick = { onDisconnectMetaProfile(profile.id) }) {
+                                        Text("Disconnect Meta", fontSize = 12.sp, color = RWColors.Accent)
+                                    }
+                                } else if (!isUserConfirmed) {
+                                    OutlinedButton(onClick = onDetectInInstagram) {
+                                        Text("Confirm in IG", fontSize = 12.sp, color = RWColors.Success)
+                                    }
+                                }
+                                OutlinedButton(onClick = { onOpenLinkProfile(profile) }) {
+                                    Text("Edit", fontSize = 12.sp, color = RWColors.TextPrimary)
+                                }
+                                OutlinedButton(onClick = { onDeleteProfileStatsOnly(profile.id) }) {
+                                    Text("Clear Stats", fontSize = 12.sp, color = RWColors.Accent)
+                                }
+                                OutlinedButton(onClick = { onDeleteProfile(profile.id, true) }) {
+                                    Text("Remove", fontSize = 12.sp, color = RWColors.Secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(color = RWColors.Divider)
+        }
+
+        // WrappiZ Cloud & Google Auth (Supabase) + Meta Config
+        item {
+            var supaUrlInput by remember(status.supabaseUrl) { mutableStateOf(status.supabaseUrl) }
+            var supaAnonInput by remember(status.supabaseAnonKey) { mutableStateOf(status.supabaseAnonKey) }
+            Text("WRAPPIZ CLOUD & AUTHENTICATION", style = MaterialTheme.typography.labelSmall, color = RWColors.Primary)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = if (status.googleAuthSignedIn) "Google / Supabase session: Signed in" else "Google / Supabase session: Not signed in (local-only still works)",
+                fontSize = 12.sp,
+                color = if (status.googleAuthSignedIn) RWColors.Success else RWColors.TextSecondary
+            )
+            Spacer(Modifier.height(8.dp))
+            androidx.compose.material3.OutlinedTextField(
+                value = supaUrlInput,
+                onValueChange = { supaUrlInput = it },
+                label = { Text("Supabase Project URL (https://...supabase.co)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
+            androidx.compose.material3.OutlinedTextField(
+                value = supaAnonInput,
+                onValueChange = { supaAnonInput = it },
+                label = { Text("Supabase Anon Key (optional if built-in)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { onSaveSupabaseConfig(supaUrlInput, supaAnonInput) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Save URL", color = RWColors.TextPrimary)
+                }
+                if (status.googleAuthSignedIn) {
+                    OutlinedButton(onClick = onSignOutGoogle, modifier = Modifier.weight(1f)) {
+                        Text("Sign Out Google", color = RWColors.Secondary)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onSignInWithGoogle,
+                        enabled = status.supabaseUrl.startsWith("https://"),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Continue w/ Google", color = RWColors.Primary)
+                    }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(color = RWColors.Divider)
         }
 
         // Tracking & Permissions
@@ -112,7 +327,7 @@ fun ProfileScreen(
             Text("TRACKING & PERMISSIONS", style = MaterialTheme.typography.labelSmall, color = RWColors.Primary)
             Spacer(Modifier.height(10.dp))
             SettingRow("Instagram Installed", if (status.instagramInstalled) "Yes" else "No", status.instagramInstalled)
-            SettingRow("Accessibility Service", if (accessibilityOk) "Enabled" else "Disabled", accessibilityOk)
+            SettingRow("Accessibility Service", if (accessibilityOk) "Enabled · Auto" else "Disabled", accessibilityOk)
             SettingRow("Battery Optimization", if (status.batteryOptimizationIgnored) "Unrestricted" else "Restricted", status.batteryOptimizationIgnored)
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -126,20 +341,31 @@ fun ProfileScreen(
                 ) {
                     Text(if (status.trackingEnabled) "Stop Tracking" else "Start Tracking")
                 }
-                OutlinedButton(
-                    onClick = onOpenAccessibilitySettings,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Text("Accessibility", color = RWColors.TextPrimary)
+                if (!accessibilityOk) {
+                    OutlinedButton(
+                        onClick = onOpenAccessibilitySettings,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Enable Access", color = RWColors.TextPrimary)
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onOpenBatterySettings,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Battery", color = RWColors.TextPrimary)
+                    }
                 }
             }
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onOpenOnboarding, modifier = Modifier.weight(1f)) {
-                    Text("Setup Guide", color = RWColors.TextPrimary)
-                }
-                OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f)) {
-                    Text("Battery", color = RWColors.TextPrimary)
+            if (!accessibilityOk) {
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onOpenOnboarding, modifier = Modifier.weight(1f)) {
+                        Text("Setup Guide", color = RWColors.TextPrimary)
+                    }
+                    OutlinedButton(onClick = onOpenBatterySettings, modifier = Modifier.weight(1f)) {
+                        Text("Battery", color = RWColors.TextPrimary)
+                    }
                 }
             }
         }
@@ -150,6 +376,23 @@ fun ProfileScreen(
             Spacer(Modifier.height(RWSpacing.md))
             Text("SCROLL ISLAND OVERLAY", style = MaterialTheme.typography.labelSmall, color = RWColors.Secondary)
             Spacer(Modifier.height(10.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("Show Floating Counter", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = RWColors.TextPrimary)
+                    Text(
+                        text = if (status.floatingCounterEnabled) "Visible over Instagram Reels" else "Off · Counts silently in background",
+                        fontSize = 12.sp,
+                        color = RWColors.TextSecondary
+                    )
+                }
+                Switch(checked = status.floatingCounterEnabled, onCheckedChange = onSetFloatingCounter)
+            }
+            Spacer(Modifier.height(8.dp))
 
             // Live Scroll Island Theme Preview
             val previewBg = Color(android.graphics.Color.parseColor(status.overlayTheme.bgHex))
@@ -275,21 +518,54 @@ fun ProfileScreen(
                 Switch(checked = status.overlayHapticsEnabled, onCheckedChange = onSetOverlayHapticsEnabled)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onOpenOverlaySettings, modifier = Modifier.weight(1f)) {
-                    Text("Overlay Perm", color = RWColors.TextPrimary)
-                }
                 OutlinedButton(onClick = onRequestNotifications, modifier = Modifier.weight(1f)) {
-                    Text("Notifications", color = RWColors.TextPrimary)
+                    Text("Notification Permission", color = RWColors.TextPrimary)
                 }
             }
         }
 
-        // Privacy & Data Controls
+        // Privacy, Data Controls & Optional Instagram Data Import
         item {
             HorizontalDivider(color = RWColors.Divider)
             Spacer(Modifier.height(RWSpacing.md))
-            Text("PRIVACY & DATA", style = MaterialTheme.typography.labelSmall, color = RWColors.Accent)
+            Text("PRIVACY, IMPORT & DATA", style = MaterialTheme.typography.labelSmall, color = RWColors.Accent)
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("Local-only tracking mode", fontSize = 13.sp, color = RWColors.TextPrimary)
+                    Text("Keep all activity strictly on this device", fontSize = 11.sp, color = RWColors.TextSecondary)
+                }
+                Switch(checked = status.localOnlyMode, onCheckedChange = onSetLocalOnlyMode)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                    Text("Hide @usernames on shared cards", fontSize = 13.sp, color = RWColors.TextPrimary)
+                    Text("Requires opt-in before sharing handles", fontSize = 11.sp, color = RWColors.TextSecondary)
+                }
+                Switch(checked = status.excludeUsernamesOnShare, onCheckedChange = onSetExcludeUsernamesOnShare)
+            }
             Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = onPickInstagramExport, modifier = Modifier.weight(1f)) {
+                    Text("Import IG JSON/ZIP", color = RWColors.Primary)
+                }
+                OutlinedButton(onClick = onDeleteImportedData, modifier = Modifier.weight(1f)) {
+                    Text("Delete Imported", color = RWColors.TextPrimary)
+                }
+            }
+            if (!importStatusMessage.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(importStatusMessage, fontSize = 11.sp, color = RWColors.Accent)
+            }
+            Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onExportJson, modifier = Modifier.weight(1f)) {
                     Text("Export JSON", color = RWColors.TextPrimary)

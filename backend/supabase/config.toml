@@ -1,0 +1,12 @@
+# Supabase CLI configuration for WrappiZ / ReelWrapped Edge Functions
+# Note: meta-oauth-start verifies Supabase Bearer JWT in code when provided;
+# meta-oauth-callback is invoked directly by Meta's browser redirect and validates cryptographic single-use `state` instead of an Authorization header.
+
+[functions.meta-oauth-start]
+verify_jwt = false
+
+[functions.meta-oauth-callback]
+verify_jwt = false
+
+[functions.meta-oauth-disconnect]
+verify_jwt = false

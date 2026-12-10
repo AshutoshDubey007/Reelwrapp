@@ -1,40 +1,30 @@
 # Test Report — ReelWrapped
 
-## 1. Automated Unit Tests (`android/`)
+## 1. Automated Unit Tests (`android/`, 2026-12-04)
 
 Executed via `.\gradlew.bat testDebugUnitTest assembleDebug --no-daemon` (JDK 21, Gradle 8.13, AGP 8.9.1):
-**Result**: `BUILD SUCCESSFUL` — **5/5 tests passed, 0 skipped, 0 failures, 0 errors.**
+**Result**: `BUILD SUCCESSFUL` in 2m 5s — **10/10 test cases passed across 7 suites, 0 skipped, 0 failures, 0 errors.**
 
 | Test Suite | Test Cases | Passed | Notes |
 |---|---|---|---|
+| `com.reelwrapped.app.AccountAttributionTest` | 4 | 4 | Multi-signal `ActiveInstagramAccountResolver`, creator-handle isolation, self-profile & clicked switcher switch, `SWITCH_DETECTED -> IDENTITY_UNKNOWN/UNASSIGNED`, new unlinked account `CONFIRMATION_REQUIRED` prompt, `Follow`-button rejection of external profiles |
+| `com.reelwrapped.app.AutonomousTrackingPolicyTest` | 1 | 1 | `floatingCounterEnabled` default `false`, `shouldShowScrollIsland` gating |
 | `com.reelwrapped.app.GenreClassifierTest` | 1 | 1 | English, Hindi (Devanagari), Hinglish classification + `UNKNOWN` fallback |
 | `com.reelwrapped.app.MetadataExtractorTest` | 1 | 1 | Extracts `@username`, caption, `#hashtags`, original audio, language, exposed Reel ID |
 | `com.reelwrapped.app.MetadataFingerprintEngineTest` | 1 | 1 | Distinguishes `EXACT_REEL_ID_MATCH`, `PROBABLE_METADATA_MATCH`, and `UNIDENTIFIED` |
-| `com.reelwrapped.app.ReelsStateMachineTest` | 1 | 1 | Reels entry, debounce, comment overlay filtering, scroll transition, session end |
-| `com.reelwrapped.app.WrappedAnalyticsEngineTest` | 1 | 1 | Scroll DNA, Reel Personality, Audio Era, Algorithm Evolution from real entities |
+| `com.reelwrapped.app.ReelsStateMachineTest` | 1 | 1 | Reels entry, home feed/DM/loop filtering, null-root & ViewPager2 transient scroll recovery |
+| `com.reelwrapped.app.WrappedAnalyticsEngineTest` | 1 | 1 | Scroll DNA, Reel Personality, Audio Era, Algorithm Evolution, account label & Hall of Fame |
 
 Build artifact verified:
-- `android/app/build/outputs/apk/debug/app-debug.apk` (60,728,578 bytes)
+- `android/app/build/outputs/apk/debug/app-debug.apk` (61,728,233 bytes)
 
-## 2. Physical Device Startup & Regression Verification
+## 2. Backend & Web Checks (2026-12-04)
 
-Executed on physical Android device (`adb-ZA222V2ZQX-ssYlVe._adb-tls-connect._tcp`) via ADB:
-- **Existing-install cold relaunch**: `Status: ok`, `TotalTime: 1266 ms`, process stayed alive (`PID=6691`)
-- **Fresh-install cold launch** (after `adb uninstall`): `Status: ok`, `TotalTime: 1608 ms`, process stayed alive (`PID=8528`)
-- **Crash buffer (`adb logcat -b crash -d`)**: 0 fatal exceptions (empty after both launches)
-- **Permissions**: App launches cleanly without Accessibility permission or Overlay permission granted.
+- `backend/` (`npm test; npm run build`, then `npm test`): `pass 1, fail 0`, TypeScript `tsc` exited `0`.
+- `web/` (`npx tsc --noEmit`): exited `0`.
 
-## 3. Physical Device 100-Reel Validation Protocol
+## 3. Physical-Device Verification (`motorola_edge_50_fusion`, Instagram `457.0.0.55.73`)
 
-*Not yet executed (requires physical Android device with `com.instagram.android` installed).*
-
-### Metrics to Measure on Physical Device
-1. Reel transition detection precision & recall (100 manually verified Reels)
-2. False-positive rate (likes, comments, shares, profile visits, DMs, loading)
-3. Creator username extraction coverage (%)
-4. Caption & hashtag extraction coverage (%)
-5. Audio metadata extraction coverage (%)
-6. Exposed Reel URL/ID frequency (%) vs probable metadata match accuracy
-7. Multilingual (English/Hindi/Hinglish) genre classification accuracy
-8. Battery, memory, and CPU usage over 15–30 min session
-9. Behaviour on screen lock, app switch, service interruption, and device reboot
+- Installed APK cleanly (`adb install -r -t` -> `Success`, cold launch `TotalTime: 1544 ms`).
+- Verified via `sqlite3` that `MIGRATION_2_3` preserved `294` legacy `recognized_reels` and `105` `tracking_sessions` as `UNASSIGNED`/`LEGACY_HISTORICAL` alongside linked profile `@_ashutosh_0.1.0_`.
+- Pending unlocked user interaction & Android 16 Accessibility toggle for live Tests 1–8 (`ReelWrappedAcc` node observation and two-account switch test).

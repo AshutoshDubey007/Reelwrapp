@@ -38,10 +38,18 @@ class WrappedAnalyticsEngineTest {
             TrackingSessionEntity(id = 1, startedAtMs = 1_700_000_000_000L, endedAtMs = 1_700_000_360_000L, reelCount = 6)
         )
         val days = listOf(
-            DailyStatEntity(dateIso = "2026-12-03", totalTransitions = 6, recognizedVideos = 4, repeatedAppearances = 2, totalDurationMs = 140_000L)
+            DailyStatEntity(
+                scopeKey = DailyStatEntity.scopeKey("prof-a", "2026-12-03"),
+                profileId = "prof-a",
+                dateIso = "2026-12-03",
+                totalTransitions = 6,
+                recognizedVideos = 4,
+                repeatedAppearances = 2,
+                totalDurationMs = 140_000L
+            )
         )
 
-        val recap = WrappedAnalyticsEngine.buildRecap(reels, sessions, days, ZoneOffset.UTC)
+        val recap = WrappedAnalyticsEngine.buildRecap(reels, sessions, days, ZoneOffset.UTC, accountLabel = "@personal")
         assertThat(recap.totalTransitions).isEqualTo(6)
         assertThat(recap.repeatedAppearances).isEqualTo(2)
         assertThat(recap.topCreator).isEqualTo("c1")
@@ -49,5 +57,8 @@ class WrappedAnalyticsEngineTest {
         assertThat(recap.algorithmEvolutionNote).contains("TECHNOLOGY")
         assertThat(recap.algorithmEvolutionNote).contains("CRICKET")
         assertThat(recap.scrollDna.totalSessions).isEqualTo(1)
+        assertThat(recap.accountLabel).isEqualTo("@personal")
+        assertThat(recap.hallOfFameSummary).contains("@c1")
+        assertThat(recap.longestSessionMinutes).isEqualTo(6)
     }
 }

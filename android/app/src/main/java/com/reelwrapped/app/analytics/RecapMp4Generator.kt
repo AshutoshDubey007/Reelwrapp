@@ -20,7 +20,8 @@ object RecapMp4Generator {
     fun generateMp4Uri(
         context: Context,
         recap: WrappedRecapSummary,
-        includeCreatorHandle: Boolean
+        includeCreatorHandle: Boolean,
+        includeAccountUsername: Boolean = false
     ): Uri {
         val width = 720
         val height = 1280
@@ -74,7 +75,12 @@ object RecapMp4Generator {
                     canvas.drawRect(0f, 0f, width * progress, 14f, accentPaint)
 
                     canvas.drawText("ReelWrapped", 60f, 140f, titlePaint)
-                    canvas.drawText(recap.trackedDateRange, 60f, 195f, subPaint)
+                    val rangeLine = if (includeAccountUsername && !recap.accountLabel.isNullOrBlank()) {
+                        "${recap.accountLabel} · ${recap.trackedDateRange}"
+                    } else {
+                        recap.trackedDateRange
+                    }
+                    canvas.drawText(rangeLine, 60f, 195f, subPaint)
 
                     val alpha = ((progress * 2.5f).coerceIn(0f, 1f) * 255).toInt()
                     bodyPaint.alpha = alpha

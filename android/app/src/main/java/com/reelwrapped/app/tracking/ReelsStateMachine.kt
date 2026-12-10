@@ -10,6 +10,14 @@ data class AccessibilityNodeSnapshot(
     val isEditable: Boolean = false,
     val isVisibleToUser: Boolean = true,
     val isSelected: Boolean = false,
+    val isChecked: Boolean = false,
+    val isCheckable: Boolean = false,
+    val boundsLeft: Int = 0,
+    val boundsTop: Int = 0,
+    val boundsRight: Int = 0,
+    val boundsBottom: Int = 0,
+    val viewportWidth: Int = 0,
+    val viewportHeight: Int = 0,
     val children: List<AccessibilityNodeSnapshot> = emptyList()
 ) {
     fun flatten(): Sequence<AccessibilityNodeSnapshot> = sequence {
@@ -33,6 +41,7 @@ enum class InstagramScreen {
     INSTAGRAM_COMMENTS,
     INSTAGRAM_SHARE_SHEET,
     INSTAGRAM_SETTINGS,
+    INSTAGRAM_ACCOUNT_SWITCHER,
     INSTAGRAM_UNKNOWN
 }
 
@@ -64,12 +73,17 @@ data class AccessibilitySignal(
     val timestampMs: Long,
     val windowClassName: String? = null,
     val sourceViewId: String? = null,
+    val sourceClassName: String? = null,
+    val isScrollableSource: Boolean = false,
     val fromIndex: Int = -1,
     val toIndex: Int = -1,
     val scrollY: Int = -1,
+    val scrollDeltaY: Int = 0,
+    val clickedLabel: String? = null,
     val rootNode: AccessibilityNodeSnapshot? = null
 ) {
     companion object {
+        const val EVENT_VIEW_CLICKED = 1
         const val EVENT_WINDOW_STATE_CHANGED = 32
         const val EVENT_WINDOW_CONTENT_CHANGED = 2048
         const val EVENT_VIEW_SCROLLED = 4096
@@ -101,6 +115,17 @@ class ReelsStateMachine(
     private var lastReelCreator: String? = null
     private var lastPagerIndex: Int = -1
     private var unknownSinceMs: Long = 0L
+
+    fun resetActiveReelOnAccountSwitch() {
+        currentState = TrackingState.OUTSIDE_INSTAGRAM
+        currentScreen = InstagramScreen.OUTSIDE_INSTAGRAM
+        lastAcceptedTransitionAtMs = 0L
+        currentReelStartedAtMs = 0L
+        lastReelIdentityKey = null
+        lastReelCreator = null
+        lastPagerIndex = -1
+        unknownSinceMs = 0L
+    }
 
     fun setPaused(paused: Boolean, timestampMs: Long): StateTransitionResult {
         isUserPaused = paused
@@ -152,7 +177,33 @@ class ReelsStateMachine(
             return leaveInstagramIfActive(signal.timestampMs, "Foreground package: ${signal.packageName}")
         }
 
-        val root = signal.rootNode ?: return noOp("No window root node")
+        val root = signal.rootNode
+        if (root == null) {
+            // Do not drop a confirmed Reels pager scroll event solely because rootInActiveWindow was momentarily null during swipe animation
+            val isScroll = signal.eventType == AccessibilitySignal.EVENT_VIEW_SCROLLED
+            val isClipsSource = signal.sourceViewId?.contains("clips_viewer") == true ||
+                signal.sourceViewId?.contains("clips_item") == true
+            val elapsed = signal.timestampMs - lastAcceptedTransitionAtMs
+            if (currentState == TrackingState.REEL_ACTIVE && isScroll && isClipsSource && elapsed >= 650L) {
+                val dwell = if (currentReelStartedAtMs > 0L) (signal.timestampMs - currentReelStartedAtMs).coerceAtLeast(0L) else 0L
+                lastAcceptedTransitionAtMs = signal.timestampMs
+                currentReelStartedAtMs = signal.timestampMs
+                if (signal.toIndex >= 0) lastPagerIndex = signal.toIndex
+                return StateTransitionResult(
+                    state = TrackingState.REEL_ACTIVE,
+                    screen = InstagramScreen.INSTAGRAM_REELS,
+                    screenConfidence = 0.85f,
+                    isNewReelTransition = true,
+                    isRejectedDuplicate = false,
+                    isRejectedNonReels = false,
+                    sessionStarted = false,
+                    sessionEnded = false,
+                    previousReelDurationMs = dwell,
+                    reason = "Reels pager scrolled during transient null root"
+                )
+            }
+            return noOp("No window root node")
+        }
         val nodes = root.flatten().toList()
         if (nodes.isEmpty()) return noOp("No nodes")
 
@@ -161,7 +212,8 @@ class ReelsStateMachine(
 
         return when (screen) {
             InstagramScreen.INSTAGRAM_COMMENTS,
-            InstagramScreen.INSTAGRAM_SHARE_SHEET -> {
+            InstagramScreen.INSTAGRAM_SHARE_SHEET,
+            InstagramScreen.INSTAGRAM_ACCOUNT_SWITCHER -> {
                 val wasActive = currentState == TrackingState.REEL_ACTIVE
                 if (wasActive || currentState == TrackingState.REELS_INTERRUPTED) {
                     currentState = TrackingState.REELS_INTERRUPTED
@@ -190,6 +242,28 @@ class ReelsStateMachine(
                 if (currentState == TrackingState.REEL_ACTIVE) {
                     if (unknownSinceMs == 0L) unknownSinceMs = signal.timestampMs
                     if ((signal.timestampMs - unknownSinceMs) < 5_000L) {
+                        val isScroll = signal.eventType == AccessibilitySignal.EVENT_VIEW_SCROLLED
+                        val isPagerSource = signal.sourceClassName?.contains("ViewPager") == true ||
+                            signal.sourceViewId?.contains("clips") == true
+                        val elapsed = signal.timestampMs - lastAcceptedTransitionAtMs
+                        if (isScroll && (isPagerSource || (signal.toIndex >= 0 && signal.toIndex != lastPagerIndex)) && elapsed >= 650L) {
+                            val dwell = if (currentReelStartedAtMs > 0L) (signal.timestampMs - currentReelStartedAtMs).coerceAtLeast(0L) else 0L
+                            lastAcceptedTransitionAtMs = signal.timestampMs
+                            currentReelStartedAtMs = signal.timestampMs
+                            if (signal.toIndex >= 0) lastPagerIndex = signal.toIndex
+                            return StateTransitionResult(
+                                state = TrackingState.REEL_ACTIVE,
+                                screen = InstagramScreen.INSTAGRAM_REELS,
+                                screenConfidence = 0.80f,
+                                isNewReelTransition = true,
+                                isRejectedDuplicate = false,
+                                isRejectedNonReels = false,
+                                sessionStarted = false,
+                                sessionEnded = false,
+                                previousReelDurationMs = dwell,
+                                reason = "Reels pager scrolled across transient loading frame"
+                            )
+                        }
                         return StateTransitionResult(
                             state = TrackingState.REEL_ACTIVE,
                             screen = InstagramScreen.INSTAGRAM_UNKNOWN,
@@ -323,12 +397,19 @@ class ReelsStateMachine(
         val isClipsPagerScroll = isScrollEvent && (
             signal.sourceViewId == "com.instagram.android:id/clips_viewer_view_pager" ||
                 signal.sourceViewId == null ||
-                signal.sourceViewId.contains("clips_viewer")
+                (signal.sourceViewId.contains("clips") && !signal.sourceViewId.contains("comment")) ||
+                signal.sourceClassName?.contains("ViewPager") == true
             )
         val elapsed = signal.timestampMs - lastAcceptedTransitionAtMs
         val pagerIndexChanged = isClipsPagerScroll && signal.toIndex >= 0 && signal.toIndex != lastPagerIndex && elapsed >= 250L
         // Instagram 457.x reports from=N to=N on recycled Reels ViewPager swipes:
-        val recycledPagerSwiped = isClipsPagerScroll && signal.sourceViewId == "com.instagram.android:id/clips_viewer_view_pager" && elapsed >= 650L
+        val identityChanged = identityKey != null && identityKey != lastReelIdentityKey
+        val recycledPagerSwiped = isClipsPagerScroll && elapsed >= 650L && (
+            signal.sourceViewId == "com.instagram.android:id/clips_viewer_view_pager" ||
+                signal.sourceViewId?.contains("clips_viewer") == true ||
+                signal.sourceClassName?.contains("ViewPager") == true ||
+                identityChanged
+            )
 
         // Count ONLY confirmed ViewPager scroll transitions inside REEL_ACTIVE (never delayed 2048 metadata loads!)
         if (pagerIndexChanged || recycledPagerSwiped) {
@@ -443,6 +524,19 @@ class ReelsStateMachine(
         val shareSheetHits = config.shareSheetIndicators.count { ind -> texts.any { it.contains(ind) } }
         if (shareSheetHits >= 2 || texts.any { it == "copy link" || it == "add to story" }) {
             return InstagramScreen.INSTAGRAM_SHARE_SHEET to 0.90f
+        }
+
+        // 2b. Account Switcher sheet (check before generic share sheet)
+        if (texts.any {
+                it.contains("go to accounts center") ||
+                    it.contains("add instagram account") ||
+                    it.contains("switch accounts") ||
+                    it.contains("log into existing account") ||
+                    it.contains("create new account")
+            } || (texts.any { it.contains("add account") || it.contains("accounts center") } &&
+                texts.any { it.contains("chats") || it.contains("notifications") || it.contains("selected") || it.startsWith("@") })
+        ) {
+            return InstagramScreen.INSTAGRAM_ACCOUNT_SWITCHER to 0.90f
         }
 
         // 3. Dedicated Reels interface (source ID OR visible Reels containers OR clips_tab selected)

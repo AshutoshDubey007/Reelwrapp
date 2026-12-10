@@ -226,4 +226,15 @@ object MetadataExtractor {
             else -> "UNKNOWN"
         }
     }
+
+    /**
+     * Delegates active account identification to ActiveInstagramAccountResolver.
+     */
+    fun extractActiveAccountSignal(
+        screen: InstagramScreen,
+        root: AccessibilityNodeSnapshot?,
+        clickedLabel: String? = null
+    ): AccountResolutionResult {
+        return ActiveInstagramAccountResolver.resolve(screen, root, clickedLabel)
+    }
 }

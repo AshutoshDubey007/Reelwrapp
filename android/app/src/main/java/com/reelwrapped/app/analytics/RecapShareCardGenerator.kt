@@ -21,7 +21,8 @@ object RecapShareCardGenerator {
     fun generatePngUri(
         context: Context,
         recap: WrappedRecapSummary,
-        includeCreatorHandle: Boolean
+        includeCreatorHandle: Boolean,
+        includeAccountUsername: Boolean = false
     ): Uri {
         val width = 1080
         val height = 1350
@@ -64,7 +65,12 @@ object RecapShareCardGenerator {
         }
 
         canvas.drawText("ReelWrapped", 80f, 130f, titlePaint)
-        canvas.drawText("Range: ${recap.trackedDateRange}", 80f, 185f, subtitlePaint)
+        val rangeLine = if (includeAccountUsername && !recap.accountLabel.isNullOrBlank()) {
+            "${recap.accountLabel} · ${recap.trackedDateRange}"
+        } else {
+            "Range: ${recap.trackedDateRange}"
+        }
+        canvas.drawText(rangeLine, 80f, 185f, subtitlePaint)
 
         var y = 310f
         fun drawStat(label: String, value: String) {

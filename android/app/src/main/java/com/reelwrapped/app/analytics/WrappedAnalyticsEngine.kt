@@ -4,7 +4,16 @@ import com.reelwrapped.app.data.local.DailyStatEntity
 import com.reelwrapped.app.data.local.RecognizedReelEntity
 import com.reelwrapped.app.data.local.TrackingSessionEntity
 import java.time.Instant
+import java.time.LocalDate
+import java.time.Year
+import java.time.YearMonth
 import java.time.ZoneId
+
+enum class WrappedPeriod(val label: String) {
+    MONTHLY("Monthly"),
+    ANNUAL("Annual"),
+    ALL_TIME("All Time")
+}
 
 data class ScrollDnaSummary(
     val peakHour24: Int?,
@@ -39,7 +48,13 @@ data class WrappedRecapSummary(
     val audioEra: AudioEraSummary,
     val coverage: MetadataCoverageSummary,
     val algorithmEvolutionNote: String,
-    val trackedDateRange: String
+    val trackedDateRange: String,
+    val accountLabel: String? = null,
+    val mostActiveDate: String? = null,
+    val longestSessionMinutes: Int = 0,
+    val hallOfFameSummary: String? = null,
+    val hasLegacyContaminatedWarning: Boolean = false,
+    val includesImportedData: Boolean = false
 )
 
 /**
@@ -48,11 +63,36 @@ data class WrappedRecapSummary(
  */
 object WrappedAnalyticsEngine {
 
+    fun filterByPeriod(
+        reels: List<RecognizedReelEntity>,
+        sessions: List<TrackingSessionEntity>,
+        dailyStats: List<DailyStatEntity>,
+        period: WrappedPeriod,
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        now: LocalDate = LocalDate.now(zoneId)
+    ): Triple<List<RecognizedReelEntity>, List<TrackingSessionEntity>, List<DailyStatEntity>> {
+        if (period == WrappedPeriod.ALL_TIME) return Triple(reels, sessions, dailyStats)
+        val prefix = when (period) {
+            WrappedPeriod.MONTHLY -> YearMonth.from(now).toString() // YYYY-MM
+            WrappedPeriod.ANNUAL -> Year.from(now).toString() // YYYY
+            WrappedPeriod.ALL_TIME -> ""
+        }
+        val fDays = dailyStats.filter { it.dateIso.startsWith(prefix) }
+        val fReels = reels.filter { r ->
+            Instant.ofEpochMilli(r.lastSeenMs).atZone(zoneId).toLocalDate().toString().startsWith(prefix)
+        }
+        val fSessions = sessions.filter { s ->
+            Instant.ofEpochMilli(s.startedAtMs).atZone(zoneId).toLocalDate().toString().startsWith(prefix)
+        }
+        return Triple(fReels, fSessions, fDays)
+    }
+
     fun buildRecap(
         reels: List<RecognizedReelEntity>,
         sessions: List<TrackingSessionEntity>,
         dailyStats: List<DailyStatEntity>,
-        zoneId: ZoneId = ZoneId.systemDefault()
+        zoneId: ZoneId = ZoneId.systemDefault(),
+        accountLabel: String? = null
     ): WrappedRecapSummary {
         val totalTransitions = dailyStats.sumOf { it.totalTransitions }
             .takeIf { it > 0 } ?: reels.sumOf { it.appearanceCount }
@@ -96,6 +136,7 @@ object WrappedAnalyticsEngine {
         val avgSessionMins = if (finishedSessions.isNotEmpty()) {
             (finishedSessions.sumOf { (it.endedAtMs!! - it.startedAtMs) } / finishedSessions.size / 60000L).toInt()
         } else 0
+        val longestSessionMins = finishedSessions.maxOfOrNull { (it.endedAtMs!! - it.startedAtMs) / 60000L }?.toInt() ?: 0
 
         val repeatRate = if (totalTransitions > 0) {
             ((repeated.toFloat() / totalTransitions) * 100f).toInt().coerceIn(0, 100)
@@ -140,6 +181,26 @@ object WrappedAnalyticsEngine {
             else -> "No tracked dates yet"
         }
 
+        val mostActiveDate = dailyStats
+            .groupBy { it.dateIso }
+            .mapValues { (_, list) -> list.sumOf { it.totalTransitions } }
+            .maxByOrNull { it.value }
+            ?.takeIf { it.value > 0 }
+            ?.let { "${it.key} (${it.value} Reels)" }
+
+        val hallOfFame = reels
+            .filter { it.appearanceCount > 1 && (!it.creatorUsername.isNullOrBlank() || !it.audioLabel.isNullOrBlank()) }
+            .maxByOrNull { it.appearanceCount }
+            ?.let { top ->
+                val who = top.creatorUsername?.let { "@$it" } ?: top.audioLabel ?: "Recognized Reel"
+                "$who (${top.appearanceCount}x appearances)"
+            }
+
+        val hasLegacyWarning = reels.any { it.dataQualityFlag == "LEGACY_HISTORICAL" } ||
+            dailyStats.any { it.dataQualityFlag == "LEGACY_HISTORICAL" }
+        val hasImported = reels.any { it.dataQualityFlag == "IMPORTED_HISTORY" } ||
+            dailyStats.any { it.dataQualityFlag == "IMPORTED_HISTORY" }
+
         return WrappedRecapSummary(
             totalTransitions = totalTransitions,
             uniqueMetadataRecords = uniqueCount,
@@ -152,7 +213,13 @@ object WrappedAnalyticsEngine {
             audioEra = audioEra,
             coverage = coverage,
             algorithmEvolutionNote = evolutionNote,
-            trackedDateRange = dateRange
+            trackedDateRange = dateRange,
+            accountLabel = accountLabel,
+            mostActiveDate = mostActiveDate,
+            longestSessionMinutes = longestSessionMins,
+            hallOfFameSummary = hallOfFame,
+            hasLegacyContaminatedWarning = hasLegacyWarning,
+            includesImportedData = hasImported
         )
     }
 

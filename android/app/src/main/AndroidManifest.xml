@@ -10,10 +10,10 @@
         </intent>
     </queries>
 
-    <!-- Optional floating counter overlay (BrainPal-inspired) -->
-    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Optional HTTPS sync, Meta Unified Login initiation & Supabase Auth -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Foreground service for Live Counter notification & tracking persistence -->
+    <!-- Foreground service for optional Live Counter notification & tracking persistence -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -30,10 +30,24 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:theme="@style/Theme.ReelWrapped">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="wrappiz"
+                    android:host="oauth"
+                    android:pathPrefix="/meta/callback" />
+                <data
+                    android:scheme="wrappiz"
+                    android:host="oauth"
+                    android:pathPrefix="/supabase/callback" />
             </intent-filter>
         </activity>
 

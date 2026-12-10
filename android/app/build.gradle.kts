@@ -18,6 +18,15 @@ android {
         versionName = "0.1.0-poc"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        val supabaseUrlProp = (project.findProperty("SUPABASE_URL") as? String)
+            ?: System.getenv("SUPABASE_URL")
+            ?: ""
+        val supabaseAnonProp = (project.findProperty("SUPABASE_ANON_KEY") as? String)
+            ?: System.getenv("SUPABASE_ANON_KEY")
+            ?: ""
+        buildConfigField("String", "SUPABASE_URL", "\"${supabaseUrlProp.replace("\"", "\\\"")}\"")
+        buildConfigField("String", "SUPABASE_ANON_KEY", "\"${supabaseAnonProp.replace("\"", "\\\"")}\"")
     }
 
     signingConfigs {

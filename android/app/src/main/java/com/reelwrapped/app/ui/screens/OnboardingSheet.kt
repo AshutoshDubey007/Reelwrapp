@@ -48,17 +48,17 @@ fun OnboardingContent(
 
         StepRow(
             number = "1",
-            title = "Accessibility Metadata Only",
-            body = "Reads visible Reel transitions, creator handles, captions, and audio labels on Instagram. Never captures screenshots, video, audio, passwords, or DMs.",
+            title = "One-Time Accessibility Permission",
+            body = "Granted once in Android Settings. Counts Reels whenever you open Instagram — without reopening ReelWrapped or asking again. Never captures screenshots, video, audio, passwords, or DMs.",
             statusText = if (accessibilityOk) "Connected" else "Action needed",
             ok = accessibilityOk
         )
 
         StepRow(
             number = "2",
-            title = "Live Floating Counter",
-            body = "A compact pill (● 12 Reels) appears only while watching Reels and vanishes when you leave.",
-            statusText = if (status.trackingEnabled) "Tracking Active" else "Ready",
+            title = "Background Counting & Floating Counter",
+            body = "Reels increase automatically in the background. Turn on Floating Counter anytime on Home or Profile to show Scroll Island over Reels.",
+            statusText = if (status.trackingEnabled) "Auto Active" else "Ready",
             ok = status.trackingEnabled
         )
 

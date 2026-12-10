@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.reelwrapped.app.domain.model.CounterMode
@@ -39,6 +40,8 @@ enum class OverlayTheme(
 
 data class PersistedTrackingPrefs(
     val trackingEnabled: Boolean = false,
+    val userStoppedTracking: Boolean = false,
+    val floatingCounterEnabled: Boolean = false,
     val counterMode: CounterMode = CounterMode.FLOATING_PILL,
     val counterSize: CounterSize = CounterSize.MEDIUM,
     val overlayTheme: OverlayTheme = OverlayTheme.MIDNIGHT_PURPLE,
@@ -47,7 +50,19 @@ data class PersistedTrackingPrefs(
     val pillX: Int = 36,
     val pillY: Int = 220,
     val pillMinimized: Boolean = false,
-    val pillOpacityPercent: Int = 92
+    val pillOpacityPercent: Int = 92,
+    val activeProfileId: String? = null,
+    val activeAttributionStatus: String = "UNASSIGNED",
+    val lastConfirmedUsername: String? = null,
+    val lastConfirmationAtMs: Long = 0L,
+    val accountSwitchAtMs: Long = 0L,
+    val profileOnboardingCompleted: Boolean = false,
+    val localOnlyMode: Boolean = true,
+    val excludeUsernamesOnShare: Boolean = true,
+    val supabaseUrl: String = "",
+    val supabaseAnonKey: String = "",
+    val supabaseAccessToken: String = "",
+    val deviceKey: String = ""
 )
 
 @Singleton
@@ -56,6 +71,8 @@ class TrackingPreferences @Inject constructor(
 ) {
     private object Keys {
         val TRACKING_ENABLED = booleanPreferencesKey("tracking_enabled")
+        val USER_STOPPED_TRACKING = booleanPreferencesKey("user_stopped_tracking")
+        val FLOATING_COUNTER_ENABLED = booleanPreferencesKey("floating_counter_enabled")
         val COUNTER_MODE = stringPreferencesKey("counter_mode")
         val COUNTER_SIZE = stringPreferencesKey("counter_size")
         val OVERLAY_THEME = stringPreferencesKey("overlay_theme")
@@ -65,11 +82,25 @@ class TrackingPreferences @Inject constructor(
         val PILL_Y = intPreferencesKey("pill_y")
         val PILL_MINIMIZED = booleanPreferencesKey("pill_minimized")
         val PILL_OPACITY = intPreferencesKey("pill_opacity")
+        val ACTIVE_PROFILE_ID = stringPreferencesKey("active_profile_id")
+        val ACTIVE_ATTRIBUTION_STATUS = stringPreferencesKey("active_attribution_status")
+        val LAST_CONFIRMED_USERNAME = stringPreferencesKey("last_confirmed_username")
+        val LAST_CONFIRMATION_AT_MS = longPreferencesKey("last_confirmation_at_ms")
+        val ACCOUNT_SWITCH_AT_MS = longPreferencesKey("account_switch_at_ms")
+        val PROFILE_ONBOARDING_COMPLETED = booleanPreferencesKey("profile_onboarding_completed")
+        val LOCAL_ONLY_MODE = booleanPreferencesKey("local_only_mode")
+        val EXCLUDE_USERNAMES_ON_SHARE = booleanPreferencesKey("exclude_usernames_on_share")
+        val SUPABASE_URL = stringPreferencesKey("supabase_url")
+        val SUPABASE_ANON_KEY = stringPreferencesKey("supabase_anon_key")
+        val SUPABASE_ACCESS_TOKEN = stringPreferencesKey("supabase_access_token")
+        val DEVICE_KEY = stringPreferencesKey("device_key")
     }
 
     val prefsFlow: Flow<PersistedTrackingPrefs> = context.trackingDataStore.data.map { prefs ->
         PersistedTrackingPrefs(
             trackingEnabled = prefs[Keys.TRACKING_ENABLED] ?: false,
+            userStoppedTracking = prefs[Keys.USER_STOPPED_TRACKING] ?: false,
+            floatingCounterEnabled = prefs[Keys.FLOATING_COUNTER_ENABLED] ?: false,
             counterMode = runCatching {
                 CounterMode.valueOf(prefs[Keys.COUNTER_MODE] ?: CounterMode.FLOATING_PILL.name)
             }.getOrDefault(CounterMode.FLOATING_PILL),
@@ -84,12 +115,32 @@ class TrackingPreferences @Inject constructor(
             pillX = prefs[Keys.PILL_X] ?: 36,
             pillY = prefs[Keys.PILL_Y] ?: 220,
             pillMinimized = prefs[Keys.PILL_MINIMIZED] ?: false,
-            pillOpacityPercent = prefs[Keys.PILL_OPACITY] ?: 92
+            pillOpacityPercent = prefs[Keys.PILL_OPACITY] ?: 92,
+            activeProfileId = prefs[Keys.ACTIVE_PROFILE_ID]?.takeIf { it.isNotBlank() },
+            activeAttributionStatus = prefs[Keys.ACTIVE_ATTRIBUTION_STATUS] ?: "UNASSIGNED",
+            lastConfirmedUsername = prefs[Keys.LAST_CONFIRMED_USERNAME]?.takeIf { it.isNotBlank() },
+            lastConfirmationAtMs = prefs[Keys.LAST_CONFIRMATION_AT_MS] ?: 0L,
+            accountSwitchAtMs = prefs[Keys.ACCOUNT_SWITCH_AT_MS] ?: 0L,
+            profileOnboardingCompleted = prefs[Keys.PROFILE_ONBOARDING_COMPLETED] ?: false,
+            localOnlyMode = prefs[Keys.LOCAL_ONLY_MODE] ?: true,
+            excludeUsernamesOnShare = prefs[Keys.EXCLUDE_USERNAMES_ON_SHARE] ?: true,
+            supabaseUrl = prefs[Keys.SUPABASE_URL].orEmpty(),
+            supabaseAnonKey = prefs[Keys.SUPABASE_ANON_KEY].orEmpty(),
+            supabaseAccessToken = prefs[Keys.SUPABASE_ACCESS_TOKEN].orEmpty(),
+            deviceKey = prefs[Keys.DEVICE_KEY].orEmpty()
         )
     }
 
     suspend fun setTrackingEnabled(enabled: Boolean) {
         context.trackingDataStore.edit { it[Keys.TRACKING_ENABLED] = enabled }
+    }
+
+    suspend fun setUserStoppedTracking(stopped: Boolean) {
+        context.trackingDataStore.edit { it[Keys.USER_STOPPED_TRACKING] = stopped }
+    }
+
+    suspend fun setFloatingCounterEnabled(enabled: Boolean) {
+        context.trackingDataStore.edit { it[Keys.FLOATING_COUNTER_ENABLED] = enabled }
     }
 
     suspend fun setCounterMode(mode: CounterMode) {
@@ -125,5 +176,57 @@ class TrackingPreferences @Inject constructor(
 
     suspend fun setPillOpacity(percent: Int) {
         context.trackingDataStore.edit { it[Keys.PILL_OPACITY] = percent.coerceIn(50, 100) }
+    }
+
+    suspend fun setActiveAttribution(
+        profileId: String?,
+        status: String,
+        confirmedUsername: String?,
+        confirmedAtMs: Long?,
+        switchAtMs: Long?
+    ) {
+        context.trackingDataStore.edit {
+            it[Keys.ACTIVE_PROFILE_ID] = profileId.orEmpty()
+            it[Keys.ACTIVE_ATTRIBUTION_STATUS] = status
+            if (confirmedUsername != null) it[Keys.LAST_CONFIRMED_USERNAME] = confirmedUsername else it.remove(Keys.LAST_CONFIRMED_USERNAME)
+            if (confirmedAtMs != null) it[Keys.LAST_CONFIRMATION_AT_MS] = confirmedAtMs
+            if (switchAtMs != null) it[Keys.ACCOUNT_SWITCH_AT_MS] = switchAtMs
+        }
+    }
+
+    suspend fun setProfileOnboardingCompleted(completed: Boolean) {
+        context.trackingDataStore.edit { it[Keys.PROFILE_ONBOARDING_COMPLETED] = completed }
+    }
+
+    suspend fun setLocalOnlyMode(localOnly: Boolean) {
+        context.trackingDataStore.edit { it[Keys.LOCAL_ONLY_MODE] = localOnly }
+    }
+
+    suspend fun setExcludeUsernamesOnShare(exclude: Boolean) {
+        context.trackingDataStore.edit { it[Keys.EXCLUDE_USERNAMES_ON_SHARE] = exclude }
+    }
+
+    suspend fun setSupabaseConfig(url: String, anonKey: String) {
+        context.trackingDataStore.edit {
+            it[Keys.SUPABASE_URL] = url.trim().trimEnd('/')
+            it[Keys.SUPABASE_ANON_KEY] = anonKey.trim()
+        }
+    }
+
+    suspend fun setSupabaseAccessToken(jwt: String) {
+        context.trackingDataStore.edit {
+            if (jwt.isBlank()) it.remove(Keys.SUPABASE_ACCESS_TOKEN)
+            else it[Keys.SUPABASE_ACCESS_TOKEN] = jwt.trim()
+        }
+    }
+
+    suspend fun getOrCreateDeviceKey(): String {
+        var resolved = ""
+        context.trackingDataStore.edit { prefs ->
+            val existing = prefs[Keys.DEVICE_KEY].orEmpty()
+            resolved = existing.ifBlank { java.util.UUID.randomUUID().toString() }
+            if (existing.isBlank()) prefs[Keys.DEVICE_KEY] = resolved
+        }
+        return resolved
     }
 }

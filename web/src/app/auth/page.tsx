@@ -28,13 +28,39 @@ export default function AuthPage() {
     setStatus(error ? error.message : "Account created. Check your email for verification.");
   }
 
+  async function handleGoogleOAuth() {
+    if (!supabase) {
+      setStatus("Supabase is not configured. Add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY.");
+      return;
+    }
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: "google",
+      options: {
+        redirectTo: `${window.location.origin}/dashboard`,
+      },
+    });
+    if (error) setStatus(error.message);
+  }
+
   return (
     <div className="max-w-md mx-auto px-4 py-16">
       <div className="p-6 rounded-2xl bg-[#16161E] border border-[#242433] space-y-5">
         <h1 className="text-2xl font-bold text-white">Sign in to ReelWrapped</h1>
         <p className="text-xs text-zinc-400">
-          Cloud sync is optional. You can always use ReelWrapped in Local-Only mode on Android without an account.
+          One ReelWrapped account supports multiple Instagram profiles, separate Wrapped recaps, and optional cloud sync. Local-only tracking on Android never requires sign-in.
         </p>
+        <button
+          type="button"
+          onClick={handleGoogleOAuth}
+          className="w-full py-2.5 rounded-lg bg-white text-[#0D0D10] text-sm font-bold hover:bg-zinc-200 transition"
+        >
+          Continue with Google
+        </button>
+        <div className="flex items-center gap-3 text-xs text-zinc-500">
+          <div className="h-px flex-1 bg-[#242433]" />
+          <span>or email</span>
+          <div className="h-px flex-1 bg-[#242433]" />
+        </div>
         <form onSubmit={handleSignIn} className="space-y-4">
           <input
             type="email"

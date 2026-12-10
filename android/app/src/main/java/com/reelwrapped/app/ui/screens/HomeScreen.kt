@@ -31,6 +31,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -67,6 +68,13 @@ fun HomeScreen(
     onOpenInstagram: () -> Unit,
     onStartTracking: () -> Unit,
     onTogglePause: () -> Unit,
+    onSetFloatingCounter: (Boolean) -> Unit,
+    onSelectTrackingProfile: (String?) -> Unit,
+    onDetectInInstagram: () -> Unit,
+    onAssociateCandidate: (com.reelwrapped.app.tracking.PendingAccountCandidate) -> Unit,
+    onDeclineCandidate: (String) -> Unit,
+    onDismissNotice: () -> Unit,
+    onOpenLinkProfile: () -> Unit,
     onOpenOnboarding: () -> Unit,
     onOpenWrapped: () -> Unit,
     onOpenProfile: () -> Unit
@@ -111,7 +119,7 @@ fun HomeScreen(
                     StatusChip(
                         status = status.serviceStatus,
                         accessibilityOk = accessibilityOk,
-                        onClick = onOpenOnboarding
+                        onClick = if (!accessibilityOk) onOpenOnboarding else onOpenProfile
                     )
                     IconButton(
                         onClick = onOpenProfile,
@@ -131,7 +139,7 @@ fun HomeScreen(
             }
         }
 
-        // Permission / Setup Attention Banner (only if needed)
+        // Permission / Setup Attention Banner (only shown once if Accessibility not yet granted)
         if (!accessibilityOk || !status.instagramInstalled) {
             item {
                 Column(
@@ -144,7 +152,7 @@ fun HomeScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Text(
-                        text = if (!status.instagramInstalled) "Instagram not detected" else "Finish 1-step setup",
+                        text = if (!status.instagramInstalled) "Instagram not detected" else "One-time setup",
                         style = MaterialTheme.typography.titleMedium,
                         color = RWColors.Accent
                     )
@@ -152,7 +160,7 @@ fun HomeScreen(
                         text = if (!status.instagramInstalled) {
                             "Install Instagram (com.instagram.android) to start tracking Reels."
                         } else {
-                            "Enable Accessibility permission so ReelWrapped can count Reels automatically. Tap to set up."
+                            "Grant Accessibility permission once so ReelWrapped tracks automatically whenever you open Instagram."
                         },
                         style = MaterialTheme.typography.bodyMedium
                     )
@@ -160,10 +168,77 @@ fun HomeScreen(
             }
         }
 
+        // Active Instagram Tracking Account Switcher
+        item {
+            ActiveTrackingAccountBar(
+                status = status,
+                onSelectTrackingProfile = onSelectTrackingProfile,
+                onDetectInInstagram = onDetectInInstagram,
+                onAddProfile = onOpenLinkProfile
+            )
+            val newCand = status.pendingNewAccountCandidate
+            if (newCand != null) {
+                Spacer(Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(RWColors.Surface)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("NEW ACCOUNT DETECTED ON THIS DEVICE", style = MaterialTheme.typography.labelSmall, color = RWColors.Secondary)
+                    Text(
+                        text = "@${newCand.username} was observed (${(newCand.confidence * 100).toInt()}%). Reels stay unassigned until confirmed.",
+                        fontSize = 12.sp,
+                        color = RWColors.TextPrimary
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onAssociateCandidate(newCand) },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = RWColors.Primary, contentColor = Color(0xFF0D0D10))
+                        ) {
+                            Text("Associate", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = { onDeclineCandidate(newCand.username) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Decline", fontSize = 12.sp, color = RWColors.TextPrimary)
+                        }
+                    }
+                }
+            }
+            val notice = status.lastVerificationNotice
+            if (!notice.isNullOrBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(RWColors.Surface)
+                        .clickable { onDismissNotice() }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(notice, fontSize = 12.sp, color = RWColors.Primary, modifier = Modifier.weight(1f))
+                    Text("Dismiss", fontSize = 11.sp, color = RWColors.TextSecondary)
+                }
+            }
+        }
+
         // Hero Statistic
         item {
+            val activeUser = status.attribution.activeProfileId?.let { id ->
+                status.profiles.firstOrNull { it.id == id }?.username
+            }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("TODAY'S REELS", style = MaterialTheme.typography.labelSmall)
+                Text(
+                    text = activeUser?.let { "TODAY'S REELS · @$it" } ?: "TODAY'S REELS · UNASSIGNED",
+                    style = MaterialTheme.typography.labelSmall
+                )
                 Row(
                     verticalAlignment = Alignment.Bottom,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -245,6 +320,45 @@ fun HomeScreen(
                         fontWeight = FontWeight.SemiBold
                     )
                 }
+            }
+        }
+
+        // Floating Counter Toggle (default OFF; background counting runs automatically)
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(RWColors.Surface)
+                    .clickable { onSetFloatingCounter(!status.floatingCounterEnabled) }
+                    .padding(horizontal = RWSpacing.md, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f).padding(end = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Floating Counter",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = RWColors.TextPrimary
+                    )
+                    Text(
+                        text = if (status.floatingCounterEnabled) {
+                            "On · Scroll Island appears over Instagram Reels"
+                        } else {
+                            "Off · Reels still count in background"
+                        },
+                        fontSize = 12.sp,
+                        color = RWColors.TextSecondary
+                    )
+                }
+                Switch(
+                    checked = status.floatingCounterEnabled,
+                    onCheckedChange = onSetFloatingCounter
+                )
             }
         }
 

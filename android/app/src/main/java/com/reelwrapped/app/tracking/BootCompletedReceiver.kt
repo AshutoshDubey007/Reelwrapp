@@ -37,12 +37,17 @@ class BootCompletedReceiver : BroadcastReceiver() {
                 val prefs = preferences.prefsFlow.first()
                 if (prefs.trackingEnabled) {
                     val today = LocalDate.now().toString()
-                    val existing = dailyStatDao.getByDate(today) ?: DailyStatEntity(dateIso = today)
+                    val profileId = prefs.activeProfileId
+                    val scopeKey = DailyStatEntity.scopeKey(profileId, today)
+                    val existing = dailyStatDao.getByScopeKey(scopeKey)
+                        ?: DailyStatEntity(scopeKey = scopeKey, profileId = profileId, dateIso = today)
                     dailyStatDao.upsert(existing.copy(trackingGapsCount = existing.trackingGapsCount + 1))
-                    ContextCompat.startForegroundService(
-                        context,
-                        Intent(context, FloatingCounterService::class.java)
-                    )
+                    if (prefs.counterMode == com.reelwrapped.app.domain.model.CounterMode.NOTIFICATION_ONLY) {
+                        ContextCompat.startForegroundService(
+                            context,
+                            Intent(context, FloatingCounterService::class.java)
+                        )
+                    }
                 }
             } catch (_: Throwable) {
             } finally {

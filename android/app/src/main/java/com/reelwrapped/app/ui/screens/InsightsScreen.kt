@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -31,12 +33,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.reelwrapped.app.analytics.WrappedRecapSummary
 import com.reelwrapped.app.data.local.DailyStatEntity
+import com.reelwrapped.app.data.local.InstagramProfileEntity
 import com.reelwrapped.app.data.local.NameCountTuple
 import com.reelwrapped.app.data.local.RecognizedReelEntity
 import com.reelwrapped.app.data.local.TrackingSessionEntity
+import com.reelwrapped.app.ui.AnalyticsScope
 import com.reelwrapped.app.ui.theme.RWColors
 import com.reelwrapped.app.ui.theme.RWSpacing
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 private enum class InsightsRange(val label: String, val days: Long) {
     DAILY("Today", 1),
@@ -47,13 +54,17 @@ private enum class InsightsRange(val label: String, val days: Long) {
 
 @Composable
 fun InsightsScreen(
+    profiles: List<InstagramProfileEntity>,
+    analyticsScope: AnalyticsScope,
+    onSelectAnalyticsScope: (AnalyticsScope) -> Unit,
     dailyStats: List<DailyStatEntity>,
     sessions: List<TrackingSessionEntity>,
     recentReels: List<RecognizedReelEntity>,
     topCreators: List<NameCountTuple>,
     topAudio: List<NameCountTuple>,
     topGenres: List<NameCountTuple>,
-    recap: WrappedRecapSummary
+    recap: WrappedRecapSummary,
+    onAssignSessionToProfile: (TrackingSessionEntity, String?) -> Unit
 ) {
     var selectedRange by remember { mutableStateOf(InsightsRange.WEEKLY) }
     val cutoffDate = LocalDate.now().minusDays(selectedRange.days - 1).toString()
@@ -73,6 +84,23 @@ fun InsightsScreen(
         item {
             Spacer(Modifier.height(RWSpacing.sm))
             Text("Insights", style = MaterialTheme.typography.headlineMedium)
+            Spacer(Modifier.height(8.dp))
+            AnalyticsScopeFilterBar(
+                profiles = profiles,
+                selectedScope = analyticsScope,
+                onSelectScope = onSelectAnalyticsScope
+            )
+            if (recap.hasLegacyContaminatedWarning || recap.includesImportedData) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = buildString {
+                        if (recap.hasLegacyContaminatedWarning) append("Includes pre-update historical data marked LEGACY_HISTORICAL. ")
+                        if (recap.includesImportedData) append("Includes user-imported Instagram archive history.")
+                    },
+                    fontSize = 11.sp,
+                    color = RWColors.Accent
+                )
+            }
             Spacer(Modifier.height(10.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 InsightsRange.entries.forEach { range ->
@@ -160,6 +188,27 @@ fun InsightsScreen(
             }
         }
 
+        // Viewing History & Unassigned/Misattributed Session Reassignment
+        item {
+            HorizontalDivider(color = RWColors.Divider)
+            Spacer(Modifier.height(RWSpacing.md))
+            Text("SESSION HISTORY & ATTRIBUTION", style = MaterialTheme.typography.labelSmall, color = RWColors.Primary)
+            Spacer(Modifier.height(8.dp))
+            if (sessions.isEmpty()) {
+                EmptyMetadataNote("No sessions recorded in this scope yet.")
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    sessions.take(10).forEach { sess ->
+                        SessionAttributionRow(
+                            session = sess,
+                            profiles = profiles,
+                            onReassign = { targetId -> onAssignSessionToProfile(sess, targetId) }
+                        )
+                    }
+                }
+            }
+        }
+
         // Metadata Recognition Coverage
         item {
             HorizontalDivider(color = RWColors.Divider)
@@ -220,4 +269,71 @@ private fun EmptyMetadataNote(message: String) {
             .background(RWColors.Surface)
             .padding(14.dp)
     )
+}
+
+@Composable
+private fun SessionAttributionRow(
+    session: TrackingSessionEntity,
+    profiles: List<InstagramProfileEntity>,
+    onReassign: (String?) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val owner = session.profileId?.let { id -> profiles.firstOrNull { it.id == id } }
+    val dateStr = remember(session.startedAtMs) {
+        Instant.ofEpochMilli(session.startedAtMs)
+            .atZone(ZoneId.systemDefault())
+            .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
+    }
+    val durMins = ((session.endedAtMs ?: session.startedAtMs) - session.startedAtMs).coerceAtLeast(0L) / 60000L
+
+    Box {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(RWColors.Surface)
+                .clickable { expanded = true }
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "$dateStr · ${session.reelCount} Reels · ${durMins}m",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = RWColors.TextPrimary
+                )
+                Text(
+                    text = if (owner != null) "@${owner.username} (${session.attributionStatus})" else "Unassigned (${session.dataQualityFlag})",
+                    fontSize = 11.sp,
+                    color = if (owner == null) RWColors.Accent else RWColors.TextSecondary
+                )
+            }
+            Text("Assign", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = RWColors.Primary)
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = RWColors.SurfaceElevated
+        ) {
+            profiles.forEach { p ->
+                DropdownMenuItem(
+                    text = { Text("${p.displayName} (@${p.username})", color = RWColors.TextPrimary) },
+                    onClick = {
+                        expanded = false
+                        onReassign(p.id)
+                    }
+                )
+            }
+            DropdownMenuItem(
+                text = { Text("Mark Unassigned", color = RWColors.Accent) },
+                onClick = {
+                    expanded = false
+                    onReassign(null)
+                }
+            )
+        }
+    }
 }

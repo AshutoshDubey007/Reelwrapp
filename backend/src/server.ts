@@ -100,10 +100,33 @@ const server = http.createServer(async (req, res) => {
         { onConflict: "user_id,device_key" }
       );
 
+      if (payload.profiles.length > 0) {
+        const profileRows = payload.profiles.map((p) => ({
+          id: p.id,
+          user_id: userId,
+          username: p.username,
+          display_name: p.displayName,
+          avatar_colour: p.avatarColour,
+          identification_method: p.identificationMethod,
+          ig_account_id: p.igAccountId ?? null,
+          oauth_provider: p.oauthProvider ?? null,
+          oauth_connected_at: p.oauthConnectedAtMs ? new Date(p.oauthConnectedAtMs).toISOString() : null,
+          token_status: p.oauthProvider === "META_UNIFIED_LOGIN" ? "CONNECTED" : "NONE",
+          is_preferred: p.isPreferred,
+          created_at: new Date(p.createdAtMs).toISOString(),
+          updated_at: new Date(p.updatedAtMs).toISOString(),
+          last_confirmed_at: p.lastConfirmedAtMs ? new Date(p.lastConfirmedAtMs).toISOString() : null,
+          archived_at: p.archivedAtMs ? new Date(p.archivedAtMs).toISOString() : null,
+        }));
+        await supabase.from("instagram_profiles").upsert(profileRows, { onConflict: "id" });
+      }
+
       if (payload.reels.length > 0) {
         const reelRows = payload.reels.map((r) => ({
           user_id: userId,
           device_key: payload.deviceKey,
+          instagram_profile_id: r.profileId ?? null,
+          data_quality_flag: r.dataQualityFlag,
           content_fingerprint: r.contentFingerprint,
           official_reel_id: r.officialReelId ?? null,
           creator_username: r.creatorUsername ?? null,
@@ -118,14 +141,14 @@ const server = http.createServer(async (req, res) => {
           first_seen_at: new Date(r.firstSeenMs).toISOString(),
           last_seen_at: new Date(r.lastSeenMs).toISOString(),
         }));
-        await supabase
-          .from("recognized_reels")
-          .upsert(reelRows, { onConflict: "user_id,device_key,content_fingerprint" });
+        await supabase.from("recognized_reels").upsert(reelRows);
       }
 
       if (payload.dailyStats.length > 0) {
         const dailyRows = payload.dailyStats.map((d) => ({
           user_id: userId,
+          instagram_profile_id: d.profileId ?? null,
+          data_quality_flag: d.dataQualityFlag,
           date_iso: d.dateIso,
           total_transitions: d.totalTransitions,
           recognized_videos: d.recognizedVideos,
@@ -133,9 +156,7 @@ const server = http.createServer(async (req, res) => {
           total_duration_ms: d.totalDurationMs,
           tracking_gaps_count: d.trackingGapsCount,
         }));
-        await supabase
-          .from("daily_stats")
-          .upsert(dailyRows, { onConflict: "user_id,date_iso" });
+        await supabase.from("daily_stats").upsert(dailyRows);
       }
 
       const summary = aggregateRecapFromRecords(payload.reels, payload.dailyStats);
@@ -143,17 +164,43 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/v1/export") {
-      const [reelsRes, dailyRes, sessionsRes] = await Promise.all([
-        supabase.from("recognized_reels").select("*"),
-        supabase.from("daily_stats").select("*"),
-        supabase.from("tracking_sessions").select("*"),
+      const profileId = url.searchParams.get("profileId");
+      let reelsQ = supabase.from("recognized_reels").select("*");
+      let dailyQ = supabase.from("daily_stats").select("*");
+      let sessionsQ = supabase.from("tracking_sessions").select("*");
+      if (profileId) {
+        reelsQ = reelsQ.eq("instagram_profile_id", profileId);
+        dailyQ = dailyQ.eq("instagram_profile_id", profileId);
+        sessionsQ = sessionsQ.eq("instagram_profile_id", profileId);
+      }
+      const [profilesRes, reelsRes, dailyRes, sessionsRes] = await Promise.all([
+        supabase.from("instagram_profiles").select("*"),
+        reelsQ,
+        dailyQ,
+        sessionsQ,
       ]);
       return sendJson(res, 200, {
         exportedAt: new Date().toISOString(),
+        profileFilter: profileId ?? "ALL",
+        profiles: profilesRes.data ?? [],
         reels: reelsRes.data ?? [],
         dailyStats: dailyRes.data ?? [],
         sessions: sessionsRes.data ?? [],
       });
+    }
+
+    if (req.method === "DELETE" && url.pathname.startsWith("/api/v1/profiles/")) {
+      const profileId = url.pathname.replace("/api/v1/profiles/", "").trim();
+      if (!profileId) return sendJson(res, 400, { error: "Missing profile id" });
+      await Promise.all([
+        supabase.from("recognized_reels").delete().eq("user_id", userId).eq("instagram_profile_id", profileId),
+        supabase.from("daily_stats").delete().eq("user_id", userId).eq("instagram_profile_id", profileId),
+        supabase.from("tracking_sessions").delete().eq("user_id", userId).eq("instagram_profile_id", profileId),
+        supabase.from("monthly_recaps").delete().eq("user_id", userId).eq("instagram_profile_id", profileId),
+        supabase.from("annual_recaps").delete().eq("user_id", userId).eq("instagram_profile_id", profileId),
+        supabase.from("instagram_profiles").delete().eq("user_id", userId).eq("id", profileId),
+      ]);
+      return sendJson(res, 200, { deletedProfileId: profileId });
     }
 
     if (req.method === "DELETE" && url.pathname === "/api/v1/account") {
@@ -164,6 +211,7 @@ const server = http.createServer(async (req, res) => {
         supabase.from("monthly_recaps").delete().eq("user_id", userId),
         supabase.from("annual_recaps").delete().eq("user_id", userId),
         supabase.from("public_recap_shares").delete().eq("user_id", userId),
+        supabase.from("instagram_profiles").delete().eq("user_id", userId),
         supabase.from("devices").delete().eq("user_id", userId),
       ]);
       return sendJson(res, 200, { deleted: true });
