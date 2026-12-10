@@ -18,7 +18,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Run Android Unit Tests & Debug Build
         working-directory: android
-        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon
 
   backend:
     runs-on: ubuntu-latest
