@@ -30,7 +30,8 @@ object DatabaseModule {
             "reelwrapped_poc.db"
         ).addMigrations(
             ReelWrappedDatabase.MIGRATION_2_3,
-            ReelWrappedDatabase.MIGRATION_3_4
+            ReelWrappedDatabase.MIGRATION_3_4,
+            ReelWrappedDatabase.MIGRATION_4_5
         ).build()
     }
 

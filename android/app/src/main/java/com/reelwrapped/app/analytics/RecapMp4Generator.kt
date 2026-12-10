@@ -1,19 +1,30 @@
 package com.reelwrapped.app.analytics
 
 import android.content.Context
-import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Typeface
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import androidx.core.content.FileProvider
+import androidx.core.graphics.toColorInt
+import androidx.core.graphics.withTranslation
+import com.reelwrapped.app.R
+import com.reelwrapped.app.ui.theme.FontRegistry
+import com.reelwrapped.app.ui.theme.ThemeId
+import com.reelwrapped.app.ui.theme.ThemeRegistry
+import com.reelwrapped.app.ui.theme.toHexRgb
 import java.io.File
+import java.text.NumberFormat
 
 /**
- * Renders a 4-second 720x1280 H.264 MP4 animated recap story on-device
- * using MediaCodec + MediaMuxer + Canvas from real WrappedRecapSummary data.
+ * Renders a 4-second 720x1280 (9:16) H.264 MP4 animated recap story on-device
+ * using MediaCodec + MediaMuxer + Canvas, bundled theme TTF typography, and Devanagari fallback.
  */
 object RecapMp4Generator {
 
@@ -21,7 +32,9 @@ object RecapMp4Generator {
         context: Context,
         recap: WrappedRecapSummary,
         includeCreatorHandle: Boolean,
-        includeAccountUsername: Boolean = false
+        includeAccountUsername: Boolean = false,
+        exportThemeId: ThemeId = ThemeRegistry.defaultThemeId,
+        isDarkVariant: Boolean? = null
     ): Uri {
         val width = 720
         val height = 1280
@@ -29,7 +42,7 @@ object RecapMp4Generator {
         val totalFrames = fps * 4
 
         val outDir = File(context.cacheDir, "recaps").apply { mkdirs() }
-        val outFile = File(outDir, "reelwrapped_story.mp4")
+        val outFile = File(outDir, "wrappiz_story.mp4")
         if (outFile.exists()) outFile.delete()
 
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -49,22 +62,55 @@ object RecapMp4Generator {
         var muxerStarted = false
         val bufferInfo = MediaCodec.BufferInfo()
 
-        val bgPaint = Paint().apply { color = Color.parseColor("#0E0E12") }
-        val accentPaint = Paint().apply { color = Color.parseColor("#8B5CF6") }
+        val def = ThemeRegistry.get(exportThemeId)
+        val useDark = isDarkVariant ?: def.signatureIsDark
+        val c = def.resolveColors(useDark)
+        val isSunsetLight = def.id == ThemeId.SUNSET_SOCIAL && !useDark
+
+        val displayTf = FontRegistry.getCanvasTypeface(context, def.typography.displayCanvasFontRes, Typeface.DEFAULT_BOLD)
+        val bodyTf = FontRegistry.getCanvasTypeface(context, def.typography.bodyCanvasFontRes, Typeface.DEFAULT)
+        val wordmarkTf = FontRegistry.getCanvasTypeface(context, R.font.bricolage_grotesque_extrabold, Typeface.DEFAULT_BOLD)
+
+        val bgInt = (if (isSunsetLight) c.wrappedBackground else c.background).toHexRgb().toColorInt()
+        val circleInt = (if (isSunsetLight) c.heroBackground else c.surfaceElevated).toHexRgb().toColorInt()
+        val accentInt = (if (isSunsetLight) c.wrappedAccent else c.primary).toHexRgb().toColorInt()
+        val textInt = c.textPrimary.toHexRgb().toColorInt()
+        val subInt = c.accentText.toHexRgb().toColorInt()
+
+        val bgPaint = Paint().apply { color = bgInt }
+        val circlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = circleInt }
+        val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentInt }
         val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 54f
-            isFakeBoldText = true
+            color = textInt
+            textSize = 46f
+            typeface = wordmarkTf
         }
+        val titleZPaint = Paint(titlePaint).apply { color = c.primary.toHexRgb().toColorInt() }
         val subPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#EC4899")
-            textSize = 32f
+            color = subInt
+            textSize = 26f
+            typeface = bodyTf
         }
-        val bodyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
+        val linePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = textInt
             textSize = 36f
-            isFakeBoldText = true
+            typeface = displayTf
         }
+
+        val nf = NumberFormat.getIntegerInstance()
+        val storyLines = buildList {
+            add("${nf.format(recap.totalTransitions)} Reels Watched")
+            add("${nf.format(recap.totalDurationMinutes)} min est. scrolling")
+            add("Personality: ${recap.reelPersonality}")
+            add("Top Category: ${recap.topGenre ?: "Unknown"}")
+            if (includeCreatorHandle) {
+                add("Top Creator: ${recap.topCreator?.let { "@$it" } ?: "Unknown"}")
+            }
+            if (!recap.audioEra.topAudioLabel.isNullOrBlank()) {
+                add("Audio Era: ${recap.audioEra.topAudioLabel}")
+            }
+        }
+        val contentWidth = width - 120
 
         try {
             for (frame in 0 until totalFrames) {
@@ -72,34 +118,47 @@ object RecapMp4Generator {
                 try {
                     canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
                     val progress = frame.toFloat() / totalFrames
+                    canvas.drawCircle(width * 0.85f, height * (0.20f + 0.04f * progress), 170f, circlePaint)
                     canvas.drawRect(0f, 0f, width * progress, 14f, accentPaint)
 
-                    canvas.drawText("ReelWrapped", 60f, 140f, titlePaint)
+                    val prefixW = titlePaint.measureText("Wrappi")
+                    canvas.drawText("Wrappi", 60f, 130f, titlePaint)
+                    canvas.drawText("Z", 60f + prefixW, 130f, titleZPaint)
+
                     val rangeLine = if (includeAccountUsername && !recap.accountLabel.isNullOrBlank()) {
                         "${recap.accountLabel} · ${recap.trackedDateRange}"
                     } else {
-                        recap.trackedDateRange
+                        "${def.id.displayName} · ${recap.trackedDateRange}"
                     }
-                    canvas.drawText(rangeLine, 60f, 195f, subPaint)
+                    canvas.drawText(rangeLine, 60f, 182f, subPaint)
 
                     val alpha = ((progress * 2.5f).coerceIn(0f, 1f) * 255).toInt()
-                    bodyPaint.alpha = alpha
+                    linePaint.alpha = alpha
 
-                    canvas.drawText("${recap.totalTransitions} Reels Watched", 60f, 360f, bodyPaint)
-                    canvas.drawText("Personality: ${recap.reelPersonality}", 60f, 460f, bodyPaint)
-                    canvas.drawText("Top Genre: ${recap.topGenre ?: "Unknown"}", 60f, 560f, bodyPaint)
-                    if (includeCreatorHandle) {
-                        canvas.drawText(
-                            "Top Creator: ${recap.topCreator?.let { "@$it" } ?: "Unknown"}",
-                            60f,
-                            660f,
-                            bodyPaint
+                    var y = 310f
+                    for (line in storyLines) {
+                        linePaint.typeface = FontRegistry.getCanvasTypefaceForText(
+                            context = context,
+                            text = line,
+                            primaryFontResId = def.typography.statsCanvasFontRes,
+                            boldFallback = true
                         )
+                        val layout = StaticLayout.Builder
+                            .obtain(line, 0, line.length, linePaint, contentWidth)
+                            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                            .setMaxLines(2)
+                            .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                            .build()
+                        canvas.withTranslation(60f, y) {
+                            layout.draw(this)
+                        }
+                        y += layout.height + 34f
                     }
+
                     canvas.drawText(
-                        "Coverage: ${recap.coverage.creatorCoveragePercent}% creator",
+                        "On-device · Metadata-only · ${recap.coverage.creatorCoveragePercent}% creator coverage",
                         60f,
-                        780f,
+                        height - 76f,
                         subPaint
                     )
                 } finally {

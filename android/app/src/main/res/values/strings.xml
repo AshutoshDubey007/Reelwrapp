@@ -1,6 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">ReelWrapped</string>
-    <string name="accessibility_service_label">ReelWrapped Reels Tracker</string>
-    <string name="accessibility_service_description">Detects Instagram Reels transitions and visible Reel metadata (creator, caption, audio label) with your explicit consent. Never reads private messages, passwords, or other apps.</string>
+    <string name="app_name">WrappiZ</string>
+    <string name="accessibility_service_label">WrappiZ Reels Tracker</string>
+    <string name="accessibility_service_description">Detects Instagram Reels transitions and visible Reel metadata (creator, caption, audio label) with your explicit consent. Never inspects payment apps, private messages, passwords, or other apps.</string>
+    <string name="scroll_island_title">Scroll Island</string>
+    <string name="scroll_island_test_badge">TEST</string>
+    <string name="scroll_island_timer_dot">· %1$s</string>
+    <plurals name="scroll_island_expanded_metrics">
+        <item quantity="one">%1$d Reel today · %2$s session</item>
+        <item quantity="other">%1$d Reels today · %2$s session</item>
+    </plurals>
+    <string name="scroll_island_milestone">★ %1$d</string>
 </resources>

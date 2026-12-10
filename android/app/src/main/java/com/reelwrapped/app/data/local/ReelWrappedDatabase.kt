@@ -15,7 +15,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ConsentRecordEntity::class,
         AccessibilityLogEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class ReelWrappedDatabase : RoomDatabase() {
@@ -92,6 +92,19 @@ abstract class ReelWrappedDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE instagram_profiles ADD COLUMN igAccountId TEXT")
                 db.execSQL("ALTER TABLE instagram_profiles ADD COLUMN oauthProvider TEXT")
                 db.execSQL("ALTER TABLE instagram_profiles ADD COLUMN oauthConnectedAtMs INTEGER")
+            }
+        }
+
+        /**
+         * Adds non-destructive classification provenance, coverage, and local user-correction columns
+         * without fabricating categories or coverage for historical records.
+         */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE recognized_reels ADD COLUMN metadataCoverage REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE recognized_reels ADD COLUMN classifierVersion TEXT NOT NULL DEFAULT '1.0-legacy'")
+                db.execSQL("ALTER TABLE recognized_reels ADD COLUMN classificationSource TEXT NOT NULL DEFAULT 'LEGACY_HISTORICAL'")
+                db.execSQL("ALTER TABLE recognized_reels ADD COLUMN userCorrected INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

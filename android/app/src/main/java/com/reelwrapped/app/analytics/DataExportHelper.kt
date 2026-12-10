@@ -49,7 +49,7 @@ object DataExportHelper {
         }
 
         val outDir = File(context.cacheDir, "recaps").apply { mkdirs() }
-        val outFile = File(outDir, "reelwrapped_export.json")
+        val outFile = File(outDir, "wrappiz_export.json")
         outFile.writeText(root.toString(2), Charsets.UTF_8)
 
         return FileProvider.getUriForFile(

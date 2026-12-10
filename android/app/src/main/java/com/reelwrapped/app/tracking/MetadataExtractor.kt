@@ -1,35 +1,44 @@
 package com.reelwrapped.app.tracking
 
 import com.reelwrapped.app.domain.model.ReelMetadataSnapshot
+import java.text.Normalizer
 
 /**
  * Extracts creator username, caption, #hashtags, audio title/artist,
  * accessible content descriptions, and legitimately exposed Reel URLs/IDs.
  *
- * Calibrated against real Instagram (457.0.0.55.73) AccessibilityNodeInfo trees:
- * - Normalizes non-breaking spaces (\u00A0) in clips_author_username
- * - Parses "<Artist> · <Song Title>" audio buttons (which omit the word "audio")
- * - Extracts captions inside clips_caption_component while filtering UFI count labels
+ * Calibrated against real Instagram AccessibilityNodeInfo trees:
+ * - Normalizes Unicode NFC, NBSP (\u00A0), and zero-width characters
+ * - Handles truncated "... more" / "See more" captions cleanly
+ * - Preserves hashtags in lowercase plus rawHashtags for CamelCase splitting
+ * - Computes honest metadataCoverage score [0f..1f] without blocking counting
  */
 object MetadataExtractor {
 
     private val usernameRegex = Regex("""^@?([a-zA-Z0-9._]{2,30})$""")
-    private val hashtagRegex = Regex("""#([\p{L}\p{N}_]{2,50})""")
+    private val hashtagRegex = Regex("""#([\p{L}\p{M}\p{N}_]{2,50})""")
     private val reelUrlRegex = Regex("""https?://(?:www\.)?instagram\.com/(?:reel|reels)/([A-Za-z0-9_-]{5,30})""")
     private val reelByRegex = Regex("""(?:reel by|profile picture of)\s+@?([a-zA-Z0-9._]{2,30})""", RegexOption.IGNORE_CASE)
     private val devanagariRegex = Regex("""[\u0900-\u097F]""")
+    private val trailingMoreRegex = Regex("""(?:\.\.\.|…)?\s*(?:see more|more)$""", RegexOption.IGNORE_CASE)
+    private val timeTokenRegex = Regex("""^\d+[smhdw]$""", RegexOption.IGNORE_CASE)
 
     private val hinglishMarkers = setOf(
-        "bhai", "yaar", "kya", "hai", "nahi", "karo", "kaise", "mera", "tera",
-        "wala", "wali", "mast", "bakwas", "pyaar", "dost", "padhai", "paisa",
-        "gaana", "naach", "khana", "safar", "desh", "zindagi", "dil", "acha",
-        "accha", "aaj", "hum", "humne", "naya", "banaya", "dekho", "bahut", "sab"
+        "bhai", "yaar", "kya", "hai", "hain", "nahi", "karo", "kaise", "mera", "meri", "mere", "tera",
+        "wala", "wali", "mast", "bakwas", "pyaar", "dost", "padhai", "paisa", "nivesh",
+        "gaana", "naach", "khana", "safar", "desh", "zindagi", "dil", "acha", "accha",
+        "aaj", "kal", "hum", "humne", "naya", "nayi", "naye", "banaya", "banayi", "dekho",
+        "bahut", "sab", "subah", "raat", "ghar", "mein", "pe", "ke", "ki", "ka", "aur",
+        "saath", "toh", "ye", "woh", "seekho", "sikho", "karna", "kare", "hua", "hogaya",
+        "khabar", "samachar", "gaadi", "kutta", "billi", "rasoi", "pahad", "ghumna", "bina"
     )
 
     private val uiNoiseExact = setOf(
         "like", "comment", "share", "repost", "remix", "more", "follow", "following",
         "reels", "home", "search", "profile", "send", "save", "saved", "audio",
-        "see more", "see less", "search and explore", "message"
+        "see more", "see less", "search and explore", "message", "sponsored",
+        "watch again", "view insights", "see translation", "original audio",
+        "add a comment", "add a comment..."
     )
 
     private val ufiCountPrefixes = listOf(
@@ -41,17 +50,44 @@ object MetadataExtractor {
         "reel by ",
         "profile picture of ",
         "follow ",
-        "double tap to play or pause"
+        "following ",
+        "double tap to play",
+        "view all ",
+        "liked by ",
+        "replied to @"
     )
 
-    private fun normalize(raw: String?): String =
-        raw?.replace('\u00A0', ' ')?.trim().orEmpty()
+    private fun normalizeText(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val clean = raw
+            .replace('\u00A0', ' ')
+            .replace("\u200B", "")
+            .replace("\u200C", "")
+            .replace("\uFEFF", "")
+            .trim()
+        val nfc = Normalizer.normalize(clean, Normalizer.Form.NFC)
+        return nfc.replace(Regex("""\s+"""), " ").trim()
+    }
 
     private fun isUiNoise(text: String): Boolean {
         val lower = text.lowercase()
         if (lower in uiNoiseExact) return true
+        if (timeTokenRegex.matches(lower)) return true
         if (ufiCountPrefixes.any { lower.startsWith(it) || lower.contains(it) }) return true
         return false
+    }
+
+    private fun cleanTruncatedCaption(raw: String): String {
+        return raw.replace(trailingMoreRegex, "").trim()
+    }
+
+    fun computeCoverage(snapshot: ReelMetadataSnapshot): Float {
+        var score = 0f
+        if (!snapshot.caption.isNullOrBlank()) score += 0.35f
+        if (snapshot.hashtags.isNotEmpty()) score += 0.25f
+        if (!snapshot.creatorUsername.isNullOrBlank()) score += 0.20f
+        if (!snapshot.audioTitle.isNullOrBlank() || snapshot.accessibleDescriptions.isNotEmpty()) score += 0.20f
+        return score.coerceIn(0f, 1f)
     }
 
     fun extract(root: AccessibilityNodeSnapshot?): ReelMetadataSnapshot {
@@ -63,6 +99,7 @@ object MetadataExtractor {
         var creator: String? = null
         var caption: String? = null
         val hashtags = linkedSetOf<String>()
+        val rawHashtags = linkedSetOf<String>()
         var audioTitle: String? = null
         var audioArtist: String? = null
         var isOriginalAudio = false
@@ -73,7 +110,7 @@ object MetadataExtractor {
         // 1. Direct ID-based creator lookup (observed: clips_author_username)
         for (node in nodes) {
             if (node.viewIdResourceName == "com.instagram.android:id/clips_author_username") {
-                val cand = normalize(node.text).ifBlank { normalize(node.contentDescription) }
+                val cand = normalizeText(node.text).ifBlank { normalizeText(node.contentDescription) }
                 val m = usernameRegex.find(cand)
                 if (m != null) {
                     creator = m.groupValues[1].lowercase()
@@ -89,24 +126,27 @@ object MetadataExtractor {
         if (captionRoot != null) {
             val captionParts = captionRoot.flatten()
                 .mapNotNull { n ->
-                    val t = normalize(n.text).ifBlank { normalize(n.contentDescription) }
-                    t.takeIf { it.isNotBlank() && !isUiNoise(it) }
+                    val t = normalizeText(n.text).ifBlank { normalizeText(n.contentDescription) }
+                    val cleaned = cleanTruncatedCaption(t)
+                    cleaned.takeIf { it.isNotBlank() && !isUiNoise(it) }
                 }
                 .distinct()
                 .toList()
             if (captionParts.isNotEmpty()) {
-                caption = captionParts.joinToString(" ").take(320)
+                caption = captionParts.joinToString(" ").take(360)
                 hashtagRegex.findAll(caption).forEach { m ->
-                    hashtags.add("#${m.groupValues[1].lowercase()}")
+                    val rawTag = m.groupValues[1]
+                    rawHashtags.add("#$rawTag")
+                    hashtags.add("#${rawTag.lowercase()}")
                 }
             }
         }
 
-        // 3. Walk all nodes for fallback creator, audio, hashtags, descriptions, and Reel URLs
+        // 3. Walk all visible nodes for fallback creator, audio, hashtags, descriptions, and Reel URLs
         for (i in nodes.indices) {
             val node = nodes[i]
-            val text = normalize(node.text)
-            val desc = normalize(node.contentDescription)
+            val text = normalizeText(node.text)
+            val desc = normalizeText(node.contentDescription)
             val id = node.viewIdResourceName.orEmpty()
 
             if (officialReelId == null) {
@@ -117,8 +157,8 @@ object MetadataExtractor {
                 }
             }
 
-            // Fallback creator detection (never from caption @mentions)
-            if (creator == null && !id.contains("caption")) {
+            // Fallback creator detection (never from caption @mentions or comment replies)
+            if (creator == null && !id.contains("caption") && !id.contains("comment") && !isUiNoise(text)) {
                 if (text.startsWith("@") && text.length in 3..32 && !text.contains(" ")) {
                     creator = usernameRegex.find(text)?.groupValues?.get(1)?.lowercase()
                 } else {
@@ -128,10 +168,9 @@ object MetadataExtractor {
                     } else if (
                         text.length in 2..30 &&
                         !text.contains(" ") &&
-                        !isUiNoise(text) &&
                         usernameRegex.matches(text) &&
                         i + 1 < nodes.size &&
-                        normalize(nodes[i + 1].text).lowercase() in setOf("follow", "following")
+                        normalizeText(nodes[i + 1].text).lowercase() in setOf("follow", "following")
                     ) {
                         creator = text.lowercase()
                     }
@@ -139,12 +178,14 @@ object MetadataExtractor {
             }
 
             // Audio detection:
-            // Pattern A: "Artist · Song Title" (observed in Instagram 457.x Button contentDescription)
+            // Pattern A: "Artist · Song Title" (ignore timestamp/noise strings)
             if (audioTitle == null && desc.contains(" · ") && !isUiNoise(desc)) {
                 val parts = desc.split(" · ", limit = 2)
-                if (parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) {
-                    audioArtist = parts[0].trim().take(80)
-                    audioTitle = parts[1].trim().take(80)
+                val p0 = parts.getOrNull(0)?.trim().orEmpty()
+                val p1 = parts.getOrNull(1)?.trim().orEmpty()
+                if (p0.isNotBlank() && p1.isNotBlank() && !timeTokenRegex.matches(p1) && !p1.equals("Follow", ignoreCase = true)) {
+                    audioArtist = p0.take(80)
+                    audioTitle = p1.take(80)
                 }
             }
             // Pattern B: "Original audio" or explicit "Audio" label
@@ -179,18 +220,29 @@ object MetadataExtractor {
 
             if (desc.length >= 6 && !isUiNoise(desc)) {
                 descriptions.add(desc.take(180))
+                hashtagRegex.findAll(desc).forEach { m ->
+                    val rawTag = m.groupValues[1]
+                    rawHashtags.add("#$rawTag")
+                    hashtags.add("#${rawTag.lowercase()}")
+                }
             }
 
             if (text.isNotBlank() && !isUiNoise(text)) {
                 hashtagRegex.findAll(text).forEach { m ->
-                    hashtags.add("#${m.groupValues[1].lowercase()}")
+                    val rawTag = m.groupValues[1]
+                    rawHashtags.add("#$rawTag")
+                    hashtags.add("#${rawTag.lowercase()}")
                 }
+                val cleanedFallback = cleanTruncatedCaption(text)
                 if (caption == null &&
-                    text.length >= 12 &&
-                    !text.startsWith("@") &&
-                    !text.equals(creator, ignoreCase = true)
+                    !id.contains("audio") &&
+                    !id.contains("comment") &&
+                    cleanedFallback.length >= 12 &&
+                    !cleanedFallback.startsWith("@") &&
+                    !cleanedFallback.equals(creator, ignoreCase = true) &&
+                    !isUiNoise(cleanedFallback)
                 ) {
-                    caption = text.take(320)
+                    caption = cleanedFallback.take(360)
                 }
             }
         }
@@ -198,7 +250,7 @@ object MetadataExtractor {
         val combinedText = listOfNotNull(caption, hashtags.joinToString(" "), descriptions.joinToString(" ")).joinToString(" ")
         val detectedLang = detectLanguage(combinedText)
 
-        return ReelMetadataSnapshot(
+        val preliminary = ReelMetadataSnapshot(
             creatorUsername = creator,
             caption = caption,
             hashtags = hashtags.toList(),
@@ -208,20 +260,22 @@ object MetadataExtractor {
             accessibleDescriptions = descriptions.take(8),
             officialReelId = officialReelId,
             officialReelUrl = officialReelUrl,
-            detectedLanguage = detectedLang
+            detectedLanguage = detectedLang,
+            rawHashtags = rawHashtags.toList()
         )
+        return preliminary.copy(metadataCoverage = computeCoverage(preliminary))
     }
 
     fun detectLanguage(text: String): String {
         if (text.isBlank()) return "UNKNOWN"
         val hasDevanagari = devanagariRegex.containsMatchIn(text)
-        val tokens = text.lowercase().split(Regex("""[^\p{L}\p{N}]+""")).filter { it.isNotBlank() }
-        val hasHinglish = tokens.any { it in hinglishMarkers }
+        val tokens = text.lowercase().split(Regex("""[^\p{L}\p{M}\p{N}]+""")).filter { it.isNotBlank() }
+        val hinglishHits = tokens.count { it in hinglishMarkers }
         val hasLatin = tokens.any { it.any { c -> c in 'a'..'z' } }
         return when {
             hasDevanagari && hasLatin -> "HI_EN_MIXED"
             hasDevanagari -> "HI"
-            hasHinglish -> "HINGLISH"
+            hinglishHits >= 2 || (hinglishHits == 1 && tokens.size <= 14) -> "HINGLISH"
             hasLatin -> "EN"
             else -> "UNKNOWN"
         }

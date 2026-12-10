@@ -6,9 +6,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Rect
+import android.os.Build
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
 import com.reelwrapped.app.BuildConfig
 import com.reelwrapped.app.domain.model.CounterMode
 import com.reelwrapped.app.overlay.ScrollIslandController
@@ -20,6 +22,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -31,6 +34,7 @@ class ReelsAccessibilityService : AccessibilityService() {
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var overlayJob: Job? = null
     private var pendingDetachJob: Job? = null
+    private var overlayWatchdogJob: Job? = null
     private var scrollIsland: ScrollIslandController? = null
     private var screenReceiverRegistered = false
     private var lastContentEventAtMs = 0L
@@ -40,6 +44,12 @@ class ReelsAccessibilityService : AccessibilityService() {
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                lastOverlayRequestedVisible = false
+                pendingDetachJob?.cancel()
+                pendingDetachJob = null
+                overlayWatchdogJob?.cancel()
+                overlayWatchdogJob = null
+                scrollIsland?.detach(requestedVisible = false)
                 coordinator.onScreenLocked()
             }
         }
@@ -48,15 +58,22 @@ class ReelsAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         Log.i(TAG, "onServiceConnected: ReelsAccessibilityService bound")
+        activeInstanceRef = WeakReference(this)
+        // Ensure zero duplicate overlays if the OS rebinds the service
+        scrollIsland?.detach(requestedVisible = false)
         if (!screenReceiverRegistered) {
-            registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+            ContextCompat.registerReceiver(
+                this,
+                screenReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
             screenReceiverRegistered = true
         }
         scrollIsland = ScrollIslandController(
             context = this,
             onTogglePause = { coordinator.togglePause() },
             onToggleBubble = { coordinator.togglePillMinimized() },
-            onSwitchProfile = { profileId -> coordinator.selectTrackingProfile(profileId) },
             onPositionSaved = { x, y -> coordinator.savePillPosition(x, y) },
             onStatusChanged = { st, req -> coordinator.setOverlayAttachmentStatus(st, req) },
             onError = { err -> coordinator.recordRuntimeError(err) }
@@ -74,10 +91,24 @@ class ReelsAccessibilityService : AccessibilityService() {
         // Ignore Accessibility events emitted by our own Scroll Island overlay window
         if (pkg == packageName) return
 
+        // Payment-app, privacy & dormant-standby guard: never touch rootInActiveWindow or event.source outside Instagram!
+        if (pkg != "com.instagram.android") {
+            val cur = coordinator.liveStatus.value
+            if (cur.trackingState != TrackingState.OUTSIDE_INSTAGRAM || cur.detectedScreen != InstagramScreen.OUTSIDE_INSTAGRAM) {
+                coordinator.onAccessibilitySignal(
+                    AccessibilitySignal(
+                        packageName = pkg,
+                        eventType = event.eventType,
+                        timestampMs = now
+                    )
+                )
+            }
+            return
+        }
+
         val curState = coordinator.liveStatus.value.trackingState
         // Throttle high-frequency 2048 content floods so 4096 Reels swipes never queue up behind 320-node IPC walks
-        if (pkg == "com.instagram.android" &&
-            isContentChanged &&
+        if (isContentChanged &&
             curState == TrackingState.REEL_ACTIVE &&
             (now - lastContentEventAtMs) < 320L &&
             !coordinator.liveStatus.value.uiInspectorEnabled
@@ -95,51 +126,22 @@ class ReelsAccessibilityService : AccessibilityService() {
         val sourceViewId = srcNode?.viewIdResourceName
         val sourceClassName = srcNode?.className?.toString() ?: event.className?.toString()
         val isScrollableSource = srcNode?.isScrollable == true
-        val clickedLabel = if (event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED) {
-            extractClickedHandleText(srcNode, event)
-        } else null
         val visited = intArrayOf(0)
         val snapshot = rootInfo?.let {
             toSnapshot(it, displayBounds.widthPixels, displayBounds.heightPixels, depth = 0, visited = visited)
         }
 
-        if (pkg == "com.instagram.android") {
+        if (BuildConfig.DEBUG) {
             Log.d(
                 TAG,
-                "IG event type=${event.eventType} src=$sourceViewId cls=${sourceClassName?.substringAfterLast('.')} from=${event.fromIndex} to=${event.toIndex} y=${event.scrollY} dy=${event.scrollDeltaY} clk=$clickedLabel nodes=${visited[0]}"
+                "IG event type=${event.eventType} src=$sourceViewId cls=${sourceClassName?.substringAfterLast('.')} from=${event.fromIndex} to=${event.toIndex} y=${event.scrollY} dx=${event.scrollDeltaX} dy=${event.scrollDeltaY} nodes=${visited[0]}"
             )
-            val screenNow = coordinator.liveStatus.value.detectedScreen
-            val safeNonPrivateScreen = screenNow != InstagramScreen.INSTAGRAM_DIRECT_MESSAGES &&
-                screenNow != InstagramScreen.INSTAGRAM_CONVERSATION
-            if (safeNonPrivateScreen && snapshot != null) {
-                if (coordinator.liveStatus.value.uiInspectorEnabled) {
-                    coordinator.updateUiDump(formatDump(snapshot))
-                }
-                if (BuildConfig.DEBUG &&
-                    (clickedLabel != null ||
-                        screenNow == InstagramScreen.INSTAGRAM_PROFILE ||
-                        screenNow == InstagramScreen.INSTAGRAM_ACCOUNT_SWITCHER) &&
-                    (now - lastDebugNodeLogAtMs) >= 900L
-                ) {
-                    lastDebugNodeLogAtMs = now
-                    val compactTree = snapshot.flatten()
-                        .filter { !it.isEditable && it.isVisibleToUser }
-                        .mapNotNull { n ->
-                            val id = n.viewIdResourceName?.substringAfter(":id/").orEmpty()
-                            val txt = n.text?.replace("\n", " ")?.take(28).orEmpty()
-                            val desc = n.contentDescription?.replace("\n", " ")?.take(28).orEmpty()
-                            val flags = buildString {
-                                if (n.isSelected) append("SEL")
-                                if (n.isChecked) append(if (isNotEmpty()) ",CHK" else "CHK")
-                            }
-                            if (id.isBlank() && txt.isBlank() && desc.isBlank() && flags.isBlank()) null
-                            else "${n.className?.substringAfterLast('.') ?: "?"}#$id[$flags] t=\"$txt\" d=\"$desc\""
-                        }
-                        .take(18)
-                        .joinToString(" | ")
-                    Log.d(TAG, "IG identity-surface nodes ($screenNow): $compactTree")
-                }
-            }
+        }
+        val screenNow = coordinator.liveStatus.value.detectedScreen
+        val safeNonPrivateScreen = screenNow != InstagramScreen.INSTAGRAM_DIRECT_MESSAGES &&
+            screenNow != InstagramScreen.INSTAGRAM_CONVERSATION
+        if (safeNonPrivateScreen && snapshot != null && coordinator.liveStatus.value.uiInspectorEnabled) {
+            coordinator.updateUiDump(formatDump(snapshot))
         }
 
         coordinator.onAccessibilitySignal(
@@ -154,32 +156,20 @@ class ReelsAccessibilityService : AccessibilityService() {
                 fromIndex = event.fromIndex,
                 toIndex = event.toIndex,
                 scrollY = event.scrollY,
+                scrollDeltaX = event.scrollDeltaX,
                 scrollDeltaY = event.scrollDeltaY,
-                clickedLabel = clickedLabel,
+                clickedLabel = null,
                 rootNode = snapshot
             )
         )
     }
 
-    private fun extractClickedHandleText(src: AccessibilityNodeInfo?, event: AccessibilityEvent): String? {
-        val parts = mutableListOf<String>()
-        event.text?.forEach { cs ->
-            cs?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
-        }
-        src?.let { node ->
-            node.text?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
-            node.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
-            for (i in 0 until minOf(node.childCount, 6)) {
-                val child = node.getChild(i) ?: continue
-                child.text?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
-                child.contentDescription?.toString()?.takeIf { it.isNotBlank() }?.let { parts.add(it) }
-            }
-        }
-        return parts.joinToString(" ").trim().takeIf { it.isNotBlank() }
-    }
-
     override fun onInterrupt() {
         Log.w(TAG, "onInterrupt: AccessibilityService interrupted")
+        lastOverlayRequestedVisible = false
+        overlayWatchdogJob?.cancel()
+        overlayWatchdogJob = null
+        activeInstanceRef = WeakReference(null)
         coordinator.setAccessibilityConnected(false)
         scrollIsland?.detach(requestedVisible = false)
     }
@@ -187,6 +177,9 @@ class ReelsAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         super.onDestroy()
         Log.i(TAG, "onDestroy: AccessibilityService destroyed")
+        lastOverlayRequestedVisible = false
+        overlayWatchdogJob?.cancel()
+        overlayWatchdogJob = null
         if (screenReceiverRegistered) {
             try {
                 unregisterReceiver(screenReceiver)
@@ -194,10 +187,48 @@ class ReelsAccessibilityService : AccessibilityService() {
             }
             screenReceiverRegistered = false
         }
+        activeInstanceRef = WeakReference(null)
         coordinator.setAccessibilityConnected(false)
         scrollIsland?.detach(requestedVisible = false)
         scrollIsland = null
         mainScope.cancel()
+    }
+
+    private fun ensureOverlayForegroundWatchdog() {
+        if (overlayWatchdogJob?.isActive == true) return
+        overlayWatchdogJob = mainScope.launch {
+            val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            while (lastOverlayRequestedVisible) {
+                delay(350L)
+                if (!lastOverlayRequestedVisible) break
+                if (pm != null && !pm.isInteractive) {
+                    lastOverlayRequestedVisible = false
+                    pendingDetachJob?.cancel()
+                    pendingDetachJob = null
+                    scrollIsland?.detach(requestedVisible = false)
+                    break
+                }
+                if (coordinator.liveStatus.value.testOverlayEnabled) continue
+                // Only inspect the active window's packageName while Scroll Island is visible,
+                // because android:packageNames="com.instagram.android" filters out Home/GPay/IRCTC events.
+                val fgPkg = runCatching { rootInActiveWindow?.packageName?.toString() }.getOrNull()
+                if (shouldHideOverlayForForegroundPackage(fgPkg, packageName)) {
+                    lastOverlayRequestedVisible = false
+                    pendingDetachJob?.cancel()
+                    pendingDetachJob = null
+                    scrollIsland?.detach(requestedVisible = false)
+                    coordinator.onAccessibilitySignal(
+                        AccessibilitySignal(
+                            packageName = fgPkg,
+                            eventType = AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED,
+                            timestampMs = System.currentTimeMillis()
+                        )
+                    )
+                    break
+                }
+            }
+            overlayWatchdogJob = null
+        }
     }
 
     private fun observeOverlayState() {
@@ -211,14 +242,15 @@ class ReelsAccessibilityService : AccessibilityService() {
                     pendingDetachJob = null
                     lastOverlayRequestedVisible = true
                     scrollIsland?.render(status, true)
+                    if (!status.testOverlayEnabled) {
+                        ensureOverlayForegroundWatchdog()
+                    }
                 } else {
-                    val immediateDetach = !status.trackingEnabled ||
-                        status.isPaused ||
-                        !status.floatingCounterEnabled ||
-                        status.counterMode != CounterMode.FLOATING_PILL
-                    if (immediateDetach) {
+                    if (shouldDetachOverlayImmediately(status)) {
                         pendingDetachJob?.cancel()
                         pendingDetachJob = null
+                        overlayWatchdogJob?.cancel()
+                        overlayWatchdogJob = null
                         if (lastOverlayRequestedVisible) {
                             lastOverlayRequestedVisible = false
                             scrollIsland?.render(status, false)
@@ -230,6 +262,8 @@ class ReelsAccessibilityService : AccessibilityService() {
                             pendingDetachJob = null
                             if (!shouldShowScrollIsland(coordinator.liveStatus.value)) {
                                 lastOverlayRequestedVisible = false
+                                overlayWatchdogJob?.cancel()
+                                overlayWatchdogJob = null
                                 scrollIsland?.render(latestStatus, false)
                             }
                         }
@@ -276,7 +310,12 @@ class ReelsAccessibilityService : AccessibilityService() {
             isEditable = node.isEditable,
             isVisibleToUser = node.isVisibleToUser,
             isSelected = node.isSelected,
-            isChecked = node.isChecked,
+            isChecked = if (Build.VERSION.SDK_INT >= 36) {
+                node.checked == AccessibilityNodeInfo.CHECKED_STATE_TRUE
+            } else {
+                @Suppress("DEPRECATION")
+                node.isChecked
+            },
             isCheckable = node.isCheckable,
             boundsLeft = rect.left,
             boundsTop = rect.top,
@@ -311,6 +350,45 @@ class ReelsAccessibilityService : AccessibilityService() {
         private const val TAG = "ReelWrappedAcc"
         private const val MAX_DEPTH = 28
         private const val MAX_NODES = 320
+        @Volatile
+        private var activeInstanceRef: WeakReference<ReelsAccessibilityService> = WeakReference(null)
+
+        /**
+         * Invoked strictly on explicit user-controlled Stop Tracking interaction.
+         * Detaches any visible Scroll Island immediately and disables the AccessibilityService
+         * via the official Android API without altering payment-app checks automatically.
+         */
+        fun requestDisableSelf(): Boolean {
+            val svc = activeInstanceRef.get() ?: return false
+            svc.mainScope.launch(Dispatchers.Main.immediate) {
+                svc.lastOverlayRequestedVisible = false
+                svc.pendingDetachJob?.cancel()
+                svc.pendingDetachJob = null
+                svc.overlayWatchdogJob?.cancel()
+                svc.overlayWatchdogJob = null
+                svc.scrollIsland?.detach(requestedVisible = false)
+                runCatching { svc.disableSelf() }
+                Log.i(TAG, "disableSelf() executed via explicit user Stop Tracking action")
+            }
+            return true
+        }
+
+        fun shouldHideOverlayForForegroundPackage(fgPackageName: String?, ownPackageName: String): Boolean {
+            if (fgPackageName.isNullOrBlank()) return true
+            if (fgPackageName == ownPackageName) return false
+            return fgPackageName != "com.instagram.android"
+        }
+
+        fun shouldDetachOverlayImmediately(status: LiveTrackingStatus): Boolean {
+            return !status.trackingEnabled ||
+                status.isPaused ||
+                !status.floatingCounterEnabled ||
+                status.counterMode != CounterMode.FLOATING_PILL ||
+                status.detectedScreen == InstagramScreen.OUTSIDE_INSTAGRAM ||
+                status.trackingState == TrackingState.OUTSIDE_INSTAGRAM ||
+                status.detectedScreen == InstagramScreen.INSTAGRAM_DIRECT_MESSAGES ||
+                status.detectedScreen == InstagramScreen.INSTAGRAM_CONVERSATION
+        }
 
         fun shouldShowScrollIsland(status: LiveTrackingStatus): Boolean {
             if (status.testOverlayEnabled) return true

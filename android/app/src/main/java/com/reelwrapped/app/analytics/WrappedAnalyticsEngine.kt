@@ -3,6 +3,7 @@ package com.reelwrapped.app.analytics
 import com.reelwrapped.app.data.local.DailyStatEntity
 import com.reelwrapped.app.data.local.RecognizedReelEntity
 import com.reelwrapped.app.data.local.TrackingSessionEntity
+import com.reelwrapped.app.domain.model.GenreCategory
 import java.time.Instant
 import java.time.LocalDate
 import java.time.Year
@@ -20,7 +21,8 @@ data class ScrollDnaSummary(
     val peakWeekday: String?,
     val avgSessionDurationMinutes: Int,
     val totalSessions: Int,
-    val repeatRatePercent: Int
+    val repeatRatePercent: Int,
+    val hourlyDistribution: Map<Int, Int> = emptyMap()
 )
 
 data class AudioEraSummary(
@@ -36,11 +38,23 @@ data class MetadataCoverageSummary(
     val genreCoveragePercent: Int
 )
 
+data class CategoryShareStat(
+    val categoryKey: String,
+    val displayLabel: String,
+    val appearances: Int,
+    val percentOfClassified: Int,
+    val percentOfAllDetected: Int
+)
+
 data class WrappedRecapSummary(
     val totalTransitions: Int,
     val uniqueMetadataRecords: Int,
     val repeatedAppearances: Int,
     val totalDurationMinutes: Int,
+    val activeDaysCount: Int = 0,
+    val averageDailyReels: Int = 0,
+    val consistencyPercent: Int = 0,
+    val uniqueCategoriesCount: Int = 0,
     val topCreator: String?,
     val topGenre: String?,
     val reelPersonality: String,
@@ -48,13 +62,19 @@ data class WrappedRecapSummary(
     val audioEra: AudioEraSummary,
     val coverage: MetadataCoverageSummary,
     val algorithmEvolutionNote: String,
+    val monthOverMonthNote: String = "Track across 2+ months for comparison.",
     val trackedDateRange: String,
     val accountLabel: String? = null,
     val mostActiveDate: String? = null,
     val longestSessionMinutes: Int = 0,
     val hallOfFameSummary: String? = null,
     val hasLegacyContaminatedWarning: Boolean = false,
-    val includesImportedData: Boolean = false
+    val includesImportedData: Boolean = false,
+    val classifiedAppearancesCount: Int = 0,
+    val unclassifiedAppearancesCount: Int = 0,
+    val topCategoriesBreakdown: List<CategoryShareStat> = emptyList(),
+    val eraTitle: String? = null,
+    val sparseMetadataNotice: String? = null
 )
 
 /**
@@ -112,6 +132,24 @@ object WrappedAnalyticsEngine {
             .groupBy { it.primaryGenre }
             .mapValues { (_, list) -> list.sumOf { it.appearanceCount } }
         val topGenre = knownGenres.maxByOrNull { it.value }?.key
+        val allAppearancesDenom = totalTransitions.coerceAtLeast(reels.sumOf { it.appearanceCount })
+        val classifiedAppearances = knownGenres.values.sum().coerceAtMost(allAppearancesDenom)
+        val unclassifiedAppearances = (allAppearancesDenom - classifiedAppearances).coerceAtLeast(0)
+        val topCategoriesBreakdown = knownGenres.entries
+            .sortedByDescending { it.value }
+            .map { (key, appearances) ->
+                CategoryShareStat(
+                    categoryKey = key,
+                    displayLabel = GenreCategory.fromStorageKey(key).displayName,
+                    appearances = appearances,
+                    percentOfClassified = if (classifiedAppearances > 0) {
+                        ((appearances * 100f) / classifiedAppearances).toInt().coerceIn(0, 100)
+                    } else 0,
+                    percentOfAllDetected = if (allAppearancesDenom > 0) {
+                        ((appearances * 100f) / allAppearancesDenom).toInt().coerceIn(0, 100)
+                    } else 0
+                )
+            }
 
         // Coverage metrics
         val creatorCov = if (uniqueCount > 0) (reels.count { !it.creatorUsername.isNullOrBlank() } * 100) / uniqueCount else 0
@@ -119,6 +157,18 @@ object WrappedAnalyticsEngine {
         val audioCov = if (uniqueCount > 0) (reels.count { !it.audioLabel.isNullOrBlank() } * 100) / uniqueCount else 0
         val genreCov = if (uniqueCount > 0) (reels.count { it.primaryGenre != "UNKNOWN" } * 100) / uniqueCount else 0
         val coverage = MetadataCoverageSummary(creatorCov, captionCov, audioCov, genreCov)
+        val topGenreAppearances = topGenre?.let { knownGenres[it] } ?: 0
+        val hasReliableGenreEvidence = topGenre != null && topGenreAppearances >= 3 && (genreCov >= 25 || classifiedAppearances >= 5)
+        val eraTitle = if (hasReliableGenreEvidence) {
+            "Your ${GenreCategory.fromStorageKey(topGenre!!).displayName} Era"
+        } else null
+        val sparseMetadataNotice = when {
+            allAppearancesDenom == 0 -> null
+            classifiedAppearances == 0 -> "No Reel metadata exposed enough signal to classify out of $allAppearancesDenom detected appearances."
+            classifiedAppearances < 3 -> "Only $classifiedAppearances of $allAppearancesDenom Reel appearances had enough caption/hashtag metadata to classify reliably."
+            genreCov < 35 -> "Categories reflect $classifiedAppearances classified appearances (${genreCov}% metadata coverage across $uniqueCount unique records)."
+            else -> null
+        }
 
         // Scroll DNA
         val hourCounts = mutableMapOf<Int, Int>()
@@ -147,7 +197,8 @@ object WrappedAnalyticsEngine {
             peakWeekday = peakWeekday,
             avgSessionDurationMinutes = avgSessionMins,
             totalSessions = sessions.size,
-            repeatRatePercent = repeatRate
+            repeatRatePercent = repeatRate,
+            hourlyDistribution = hourCounts.toMap()
         )
 
         // Audio Era
@@ -166,7 +217,7 @@ object WrappedAnalyticsEngine {
 
         val personality = derivePersonality(
             totalTransitions = totalTransitions,
-            topGenre = topGenre,
+            reliableTopGenre = if (hasReliableGenreEvidence) GenreCategory.fromStorageKey(topGenre!!).displayName else null,
             peakHour = peakHour,
             repeatRate = repeatRate,
             uniqueCreators = reels.mapNotNull { it.creatorUsername }.distinct().size
@@ -174,11 +225,42 @@ object WrappedAnalyticsEngine {
 
         val evolutionNote = computeAlgorithmEvolution(reels)
 
-        val sortedDates = dailyStats.map { it.dateIso }.sorted()
+        val sortedDates = dailyStats.filter { it.totalTransitions > 0 }.map { it.dateIso }.distinct().sorted()
+        val activeDaysCount = sortedDates.size
+        val averageDailyReels = if (activeDaysCount > 0) totalTransitions / activeDaysCount else 0
+        val consistencyPercent = if (sortedDates.size >= 2) {
+            val firstD = runCatching { LocalDate.parse(sortedDates.first()) }.getOrNull()
+            val lastD = runCatching { LocalDate.parse(sortedDates.last()) }.getOrNull()
+            if (firstD != null && lastD != null) {
+                val span = (java.time.temporal.ChronoUnit.DAYS.between(firstD, lastD).toInt() + 1).coerceAtLeast(1)
+                ((activeDaysCount * 100) / span).coerceIn(0, 100)
+            } else 100
+        } else if (activeDaysCount == 1) 100 else 0
+
         val dateRange = when {
             sortedDates.size >= 2 -> "${sortedDates.first()} to ${sortedDates.last()}"
             sortedDates.size == 1 -> sortedDates.first()
             else -> "No tracked dates yet"
+        }
+
+        val monthlyTotals = dailyStats
+            .groupBy { it.dateIso.take(7) }
+            .mapValues { (_, list) -> list.sumOf { it.totalTransitions } }
+            .entries
+            .sortedBy { it.key }
+        val monthOverMonthNote = if (monthlyTotals.size >= 2) {
+            val prev = monthlyTotals[monthlyTotals.size - 2]
+            val curr = monthlyTotals.last()
+            val delta = curr.value - prev.value
+            val pctStr = if (prev.value > 0) {
+                val pct = ((delta.toFloat() / prev.value) * 100f).toInt()
+                if (pct >= 0) "+$pct%" else "$pct%"
+            } else {
+                "${curr.value} Reels"
+            }
+            "${curr.key} (${curr.value}) vs ${prev.key} (${prev.value}): $pctStr"
+        } else {
+            "Track across 2+ months to unlock month-to-month comparison."
         }
 
         val mostActiveDate = dailyStats
@@ -206,6 +288,10 @@ object WrappedAnalyticsEngine {
             uniqueMetadataRecords = uniqueCount,
             repeatedAppearances = repeated,
             totalDurationMinutes = (totalDurationMs / 60000L).toInt(),
+            activeDaysCount = activeDaysCount,
+            averageDailyReels = averageDailyReels,
+            consistencyPercent = consistencyPercent,
+            uniqueCategoriesCount = knownGenres.size,
             topCreator = topCreator,
             topGenre = topGenre,
             reelPersonality = personality,
@@ -213,19 +299,25 @@ object WrappedAnalyticsEngine {
             audioEra = audioEra,
             coverage = coverage,
             algorithmEvolutionNote = evolutionNote,
+            monthOverMonthNote = monthOverMonthNote,
             trackedDateRange = dateRange,
             accountLabel = accountLabel,
             mostActiveDate = mostActiveDate,
             longestSessionMinutes = longestSessionMins,
             hallOfFameSummary = hallOfFame,
             hasLegacyContaminatedWarning = hasLegacyWarning,
-            includesImportedData = hasImported
+            includesImportedData = hasImported,
+            classifiedAppearancesCount = classifiedAppearances,
+            unclassifiedAppearancesCount = unclassifiedAppearances,
+            topCategoriesBreakdown = topCategoriesBreakdown,
+            eraTitle = eraTitle,
+            sparseMetadataNotice = sparseMetadataNotice
         )
     }
 
     private fun derivePersonality(
         totalTransitions: Int,
-        topGenre: String?,
+        reliableTopGenre: String?,
         peakHour: Int?,
         repeatRate: Int,
         uniqueCreators: Int
@@ -239,24 +331,26 @@ object WrappedAnalyticsEngine {
         }
         return when {
             repeatRate >= 25 -> "${timeTag}Loop Connoisseur"
-            uniqueCreators >= 15 && topGenre != null -> "${timeTag}$topGenre Explorer"
-            topGenre != null -> "${timeTag}$topGenre Enthusiast"
-            else -> "${timeTag}Quiet Scroller"
+            uniqueCreators >= 15 && reliableTopGenre != null -> "${timeTag}$reliableTopGenre Explorer"
+            reliableTopGenre != null -> "${timeTag}$reliableTopGenre Enthusiast"
+            else -> "${timeTag}Steady Scroller"
         }
     }
 
     private fun computeAlgorithmEvolution(reels: List<RecognizedReelEntity>): String {
         val known = reels.filter { it.primaryGenre != "UNKNOWN" }.sortedBy { it.firstSeenMs }
-        if (known.size < 4) return "Not enough classified Reels yet to measure evolution."
+        if (known.size < 4 || known.sumOf { it.appearanceCount } < 6) {
+            return "Not enough classified Reels yet to measure category shifts."
+        }
         val mid = known.size / 2
         val earlyTop = known.take(mid).groupingBy { it.primaryGenre }.eachCount().maxByOrNull { it.value }?.key
         val lateTop = known.drop(mid).groupingBy { it.primaryGenre }.eachCount().maxByOrNull { it.value }?.key
         return if (earlyTop != null && lateTop != null && earlyTop != lateTop) {
-            "Shifted from $earlyTop to $lateTop"
+            "Shifted from ${GenreCategory.fromStorageKey(earlyTop).displayName} to ${GenreCategory.fromStorageKey(lateTop).displayName}"
         } else if (lateTop != null) {
-            "Consistent focus on $lateTop"
+            "Consistent focus on ${GenreCategory.fromStorageKey(lateTop).displayName}"
         } else {
-            "Not enough classified Reels yet to measure evolution."
+            "Not enough classified Reels yet to measure category shifts."
         }
     }
 }

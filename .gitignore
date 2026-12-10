@@ -3,7 +3,10 @@ android/.gradle/
 android/build/
 android/*/build/
 android/local.properties
+android/keystore.properties
 android/.idea/
+.idea/
+*.iml
 android/*.iml
 android/.cxx/
 android/captures/

@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.graphics.toColorInt
 import com.reelwrapped.app.data.local.InstagramProfileEntity
 import com.reelwrapped.app.tracking.PendingAccountCandidate
 import com.reelwrapped.app.ui.theme.RWColors
@@ -138,7 +139,7 @@ fun LinkProfileContent(
                         modifier = Modifier
                             .size(30.dp)
                             .clip(CircleShape)
-                            .background(Color(android.graphics.Color.parseColor(hex)))
+                            .background(Color(hex.toColorInt()))
                             .then(if (selected) Modifier.border(2.5.dp, Color.White, CircleShape) else Modifier)
                             .clickable { selectedHex = hex }
                     )
@@ -281,7 +282,7 @@ fun LinkProfileContent(
                     modifier = Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .background(Color(android.graphics.Color.parseColor(selectedHex))),
+                        .background(Color(selectedHex.toColorInt())),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(previewInitial, fontSize = 20.sp, fontWeight = FontWeight.Black, color = Color(0xFF0D0D10))
@@ -322,7 +323,7 @@ fun LinkProfileContent(
                         modifier = Modifier
                             .size(32.dp)
                             .clip(CircleShape)
-                            .background(Color(android.graphics.Color.parseColor(hex)))
+                            .background(Color(hex.toColorInt()))
                             .then(if (selected) Modifier.border(2.5.dp, Color.White, CircleShape) else Modifier)
                             .clickable { selectedHex = hex }
                     )

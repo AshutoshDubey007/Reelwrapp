@@ -1,157 +1,435 @@
 package com.reelwrapped.app.ml
 
+import com.reelwrapped.app.domain.model.ClassificationResult
+import com.reelwrapped.app.domain.model.ClassificationSource
 import com.reelwrapped.app.domain.model.GenreCategory
 import com.reelwrapped.app.domain.model.GenrePrediction
 import com.reelwrapped.app.domain.model.ReelMetadataSnapshot
+import com.reelwrapped.app.tracking.MetadataExtractor
 
 /**
- * Lightweight on-device multilingual semantic genre classifier.
- * Supports English, Hindi (Devanagari), and Hinglish (Romanized Hindi) across
- * captions, hashtags, accessible content descriptions, and audio metadata.
+ * 5-Layer Hybrid On-Device Multilingual Reel Classifier (v2.0-hybrid).
  *
- * Returns UNKNOWN when evidence is insufficient rather than fabricating categories.
- * Never infers sensitive personal, political, or medical attributes.
+ * Layers:
+ * A — Metadata Normalization & generic-tag filtering (TextNormalizer)
+ * B — Weighted Strong vs Weak Domain Signals (English, Hindi Devanagari, Hinglish)
+ * C — On-Device Semantic Concept + Char-4gram Cosine Scoring (SemanticTextClassifier)
+ * D — Optional Bounded Local Creator History Bias (never overrides strong current text)
+ * E — Calibrated Confidence & Honest Unknown Handling
+ *
+ * Strictly metadata-only: never claims visual video or audio waveform recognition.
  */
 object GenreClassifier {
 
-    private const val MIN_CONFIDENCE_THRESHOLD = 0.28f
+    const val CLASSIFIER_VERSION = "2.0-hybrid"
+    private const val MIN_COMBINED_ACCEPT_SCORE = 0.72f
+    private const val MIN_SEMANTIC_SOLO_SCORE = 0.21f
+    private const val CREATOR_HISTORY_MIN_OBSERVATIONS = 4
+    private const val CREATOR_HISTORY_MIN_DOMINANCE = 0.55f
 
-    private val keywordMap: Map<GenreCategory, List<String>> = mapOf(
-        GenreCategory.COMEDY to listOf(
-            "funny", "comedy", "skit", "joke", "laugh", "relatable", "parody", "standup", "prank",
-            "hasna", "mazaak", "chutkula", "हंसी", "कॉमेडी", "मजाक", "kabhi", "logic", "lmao", "lol"
-        ),
-        GenreCategory.MEMES to listOf(
-            "meme", "memes", "shitpost", "pov", "bro", "literally me", "dank", "trend",
-            "bakchodi", "moyemoye", "मीम", "😂", "🤣"
-        ),
-        GenreCategory.FITNESS to listOf(
-            "workout", "gym", "fitness", "cardio", "protein", "lift", "hypertrophy", "squat", "deadlift", "calisthenics",
-            "kasrat", "vyayam", "bodybuilding", "जिम", "वर्कआउट", "फिटनेस"
-        ),
-        GenreCategory.SPORTS to listOf(
-            "athlete", "tournament", "championship", "match", "highlights", "olympics", "nba", "ufc", "f1",
-            "khel", "खेल"
-        ),
-        GenreCategory.FOOTBALL to listOf(
-            "football", "soccer", "goal", "premier league", "champions league", "messi", "ronaldo", "fifa", "ucl",
-            "फुटबॉल"
-        ),
-        GenreCategory.CRICKET to listOf(
-            "cricket", "ipl", "wicket", "sixer", "virat", "kohli", "dhoni", "t20", "test match", "bcci",
-            "क्रिकेट", "छक्का", "विकेट"
-        ),
-        GenreCategory.GAMING to listOf(
-            "gaming", "gamer", "gameplay", "fps", "valorant", "minecraft", "fortnite", "gta", "ps5", "xbox", "esports",
-            "bgmi", "गेमिंग"
-        ),
-        GenreCategory.TECHNOLOGY to listOf(
-            "tech", "gadget", "smartphone", "android", "iphone", "coding", "developer", "software", "laptop", "hardware",
-            "टेक", "तकनीक"
-        ),
-        GenreCategory.ARTIFICIAL_INTELLIGENCE to listOf(
-            "ai", "artificial intelligence", "llm", "chatgpt", "gemini", "claude", "machine learning", "neural", "prompt",
-            "एआई"
-        ),
-        GenreCategory.EDUCATION to listOf(
-            "learn", "tutorial", "explained", "science", "history", "math", "study", "lesson", "fact", "howto",
-            "education", "university", "college", "course", "exam", "padhai", "seekho", "gyan", "पढ़ाई", "ज्ञान", "सीखो"
-        ),
-        GenreCategory.BUSINESS to listOf(
-            "startup", "entrepreneur", "business", "marketing", "saas", "founder", "brand", "ecommerce", "b2b",
-            "vyapar", "dukaan", "बिजनेस", "व्यापार"
-        ),
-        GenreCategory.FINANCE to listOf(
-            "finance", "investing", "stocks", "crypto", "budget", "saving", "wealth", "dividend", "etf", "trading",
-            "paisa", "nivesh", "share market", "निवेश", "पैसा"
-        ),
-        GenreCategory.TRAVEL to listOf(
-            "travel", "trip", "vacation", "flight", "hotel", "beach", "mountains", "explore", "wanderlust", "itinerary",
-            "safar", "ghumna", "pahad", "यात्रा", "सफर"
-        ),
-        GenreCategory.FOOD to listOf(
-            "recipe", "cooking", "food", "foodie", "chef", "bake", "pasta", "dessert", "restaurant", "streetfood",
-            "khana", "rasoi", "chai", "biryani", "खाना", "रेसिपी"
-        ),
-        GenreCategory.FASHION to listOf(
-            "outfit", "ootd", "fashion", "style", "streetwear", "sneakers", "wardrobe", "fitcheck",
-            "kapde", "kurta", "saree", "फैशन"
-        ),
-        GenreCategory.LIFESTYLE to listOf(
-            "lifestyle", "routine", "morning routine", "day in my life", "vlog", "aesthetic", "minimalist",
-            "skincare", "pigmentation", "acne", "serum", "grooming", "beard", "zindagi", "जिंदगी"
-        ),
-        GenreCategory.MUSIC to listOf(
-            "music", "song", "singer", "guitar", "piano", "beats", "remix", "cover", "concert", "lyrics",
-            "spotify", "spotifywrapped", "spotifywrapped2026", "unplugged", "gaana", "sangeet", "bollywood", "गाना", "संगीत"
-        ),
-        GenreCategory.DANCE to listOf(
-            "dance", "choreography", "dancer", "hiphop", "ballet", "reelsdance",
-            "naach", "डांस", "नाच"
-        ),
-        GenreCategory.MOVIES to listOf(
-            "movie", "film", "cinema", "trailer", "actor", "director", "netflix", "scene", "series",
-            "anime", "tvアニメ", "アニメ", "फिल्म", "सिनेमा"
-        ),
-        GenreCategory.MOTIVATION to listOf(
-            "motivation", "mindset", "discipline", "grind", "hustle", "inspire", "success", "quotes",
-            "mehnat", "lakshya", "प्रेरणा", "मेहनत"
-        ),
-        GenreCategory.ANIMALS to listOf(
-            "dog", "cat", "puppy", "kitten", "pet", "wildlife", "animals", "cute",
-            "kutta", "billi", "जानवर"
-        ),
-        GenreCategory.AUTOMOTIVE to listOf(
-            "car", "cars", "supercar", "motorcycle", "engine", "drift", "bmw", "porsche", "automotive",
-            "gaadi", "bike", "गाड़ी"
-        ),
-        GenreCategory.PHOTOGRAPHY to listOf(
-            "photography", "camera", "lens", "lightroom", "photoshoot", "portrait", "cinematography",
-            "फोटोग्राफी"
-        ),
-        GenreCategory.NEWS to listOf(
-            "news", "breaking", "update", "headline", "report", "journalism",
-            "khabar", "samachar", "समाचार", "खबर"
-        )
+    private data class KeywordRule(
+        val term: String,
+        val weight: Float,
+        val isDevanagari: Boolean = term.any { it.code > 127 }
     )
 
-    fun classify(metadata: ReelMetadataSnapshot): List<GenrePrediction> {
-        val captionTokens = metadata.caption.orEmpty().lowercase()
-        val hashtagTokens = metadata.hashtags.joinToString(" ").lowercase()
-        val descTokens = metadata.accessibleDescriptions.joinToString(" ").lowercase()
-        val audioTokens = listOfNotNull(metadata.audioTitle, metadata.audioArtist).joinToString(" ").lowercase()
+    private fun s(vararg terms: String): List<KeywordRule> = terms.map { KeywordRule(it, 1.55f) }
+    private fun w(vararg terms: String): List<KeywordRule> = terms.map { KeywordRule(it, 0.45f) }
 
-        if (captionTokens.isBlank() && hashtagTokens.isBlank() && descTokens.isBlank() && audioTokens.isBlank()) {
-            return listOf(GenrePrediction(GenreCategory.UNKNOWN, 0f))
-        }
+    private val weightedLexicon: Map<GenreCategory, List<KeywordRule>> = mapOf(
+        GenreCategory.COMEDY to s(
+            "comedy", "funny", "skit", "joke", "jokes", "standup", "parody", "prank",
+            "humour", "humor", "spoof", "satire", "improv", "emoji_laugh",
+            "hasna", "mazaak", "chutkula", "hasi", "कॉमेडी", "हंसी", "मजाक", "चुटकुला", "हंसीमजाक"
+        ) + w("laugh", "relatable", "mom", "dad", "barber", "bhai", "friend"),
 
-        val scores = mutableListOf<GenrePrediction>()
+        GenreCategory.MEMES to s(
+            "meme", "memes", "shitpost", "dank", "moyemoye", "bakchodi", "memepage",
+            "workmemes", "desimemes", "collegememes", "relatablememes", "मीम", "मीम्स"
+        ) + w("pov", "literally", "salary", "traffic", "relatable"),
 
-        for ((category, keywords) in keywordMap) {
-            var weightedHits = 0f
-            for (kw in keywords) {
-                val pattern = if (kw.any { it.code > 127 }) {
-                    Regex(Regex.escape(kw))
+        GenreCategory.FITNESS to s(
+            "workout", "gym", "fitness", "hypertrophy", "squat", "squats", "deadlift",
+            "calisthenics", "bodybuilding", "biceps", "bicep", "powerlifting", "strengthtraining",
+            "barbell", "dumbbell", "pullups", "pushups", "plank", "cardio", "protein", "whey",
+            "yoga", "kasrat", "vyayam", "जिम", "वर्कआउट", "फिटनेस", "कसरत", "व्यायाम", "योग"
+        ) + w("leg", "chest", "back", "shoulder", "abs", "mobility", "diet", "steps"),
+
+        GenreCategory.SPORTS to s(
+            "olympics", "badminton", "nba", "basketball", "ufc", "mma", "f1", "formula",
+            "tennis", "kabaddi", "javelin", "marathon", "swimming", "hockey", "archery",
+            "championship", "athlete", "athletics", "खेल", "ओलंपिक", "कबड्डी", "हॉकी", "खिलाड़ी"
+        ) + w("match", "tournament", "highlights", "khel", "court", "race", "finish"),
+
+        GenreCategory.FOOTBALL to s(
+            "football", "soccer", "messi", "ronaldo", "fifa", "ucl", "laliga", "barcelona",
+            "goalkeeper", "nutmeg", "freekick", "tiki", "फुटबॉल", "फीफा"
+        ) + w("goal", "header", "penalty", "turf", "striker", "league", "kick"),
+
+        GenreCategory.CRICKET to s(
+            "cricket", "ipl", "virat", "kohli", "dhoni", "bumrah", "rohit", "bcci",
+            "wicket", "yorker", "sixer", "googly", "powerplay", "क्रिकेट", "छक्का", "विकेट", "आईपीएल"
+        ) + w("bowling", "batting", "stumps", "century", "catch", "match"),
+
+        GenreCategory.GAMING to s(
+            "gaming", "gamer", "gameplay", "valorant", "minecraft", "fortnite", "gta",
+            "ps5", "xbox", "esports", "bgmi", "eldenring", "cs2", "speedrun", "playstation",
+            "गेमिंग", "गेमर", "गेमप्ले", "ईस्पोर्ट्स", "बीजीएमआई"
+        ) + w("fps", "clutch", "squad", "controller", "stream", "rank"),
+
+        GenreCategory.TECHNOLOGY to s(
+            "tech", "gadget", "gadgets", "smartphone", "smartphones", "iphone", "android",
+            "laptop", "macbook", "snapdragon", "hardware", "unboxing", "cybersecurity",
+            "earbuds", "ssd", "oled", "cloudflare", "टेक", "तकनीक", "गैजेट्स", "टेक्नोलॉजी"
+        ) + w("camera", "battery", "review", "setup", "wireless", "5g", "usb"),
+
+        GenreCategory.ARTIFICIAL_INTELLIGENCE to s(
+            "ai", "llm", "llms", "chatgpt", "gemini", "claude", "neural", "transformer",
+            "quantization", "quantized", "pytorch", "stablediffusion", "ollama", "lora",
+            "embeddings", "rag", "prompt", "machine learning", "deep learning", "artificial intelligence",
+            "एआई", "चैटजीपीटी", "मशीन लर्निंग", "आर्टिफिशियलइंटेलिजेंस"
+        ) + w("agent", "diffusion", "weights", "benchmark", "vector"),
+
+        GenreCategory.PROGRAMMING to s(
+            "programming", "coding", "developer", "kotlin", "coroutines", "stateflow",
+            "python", "javascript", "typescript", "react", "reactjs", "nextjs", "rust",
+            "fastapi", "dsa", "leetcode", "git", "sql", "docker", "kubernetes", "regex",
+            "jetpackcompose", "database", "प्रोग्रामिंग", "कोडिंग", "पायथन", "जावास्क्रिप्ट"
+        ) + w("frontend", "backend", "api", "hooks", "debug", "compiler", "software"),
+
+        GenreCategory.EDUCATION to s(
+            "education", "science", "physics", "chemistry", "biology", "geography",
+            "calculus", "trigonometry", "quantum", "upsc", "jee", "ielts", "syllabus",
+            "padhai", "seekho", "gyan", "शिक्षा", "पढ़ाई", "ज्ञान", "सीखो", "विज्ञान", "गणित", "इतिहास"
+        ) + w("study", "exam", "history", "math", "learn", "explained", "facts", "tutorial"),
+
+        GenreCategory.BUSINESS to s(
+            "startup", "entrepreneur", "business", "saas", "founder", "founders",
+            "ecommerce", "b2b", "d2c", "branding", "marketing", "franchise", "roas",
+            "vyapar", "dukaan", "बिजनेस", "व्यापार", "स्टार्टअप", "उद्यमिता", "मार्केटिंग"
+        ) + w("margin", "client", "agency", "retention", "revenue", "gst"),
+
+        GenreCategory.FINANCE to s(
+            "finance", "investing", "stocks", "crypto", "bitcoin", "dividend", "etf",
+            "sip", "nifty", "mutual", "reits", "emi", "tax", "paisa", "nivesh",
+            "निवेश", "पैसा", "बचत", "फाइनेंस", "शेयर बाजार", "म्यूचुअल फंड"
+        ) + w("budget", "saving", "wealth", "trading", "credit", "insurance", "loan"),
+
+        GenreCategory.TRAVEL to s(
+            "travel", "itinerary", "vacation", "wanderlust", "passport", "visa",
+            "backpacking", "trek", "trekking", "gokarna", "spiti", "kyoto", "manali",
+            "safar", "ghumna", "pahad", "यात्रा", "सफर", "घूमना", "पर्यटन"
+        ) + w("trip", "flight", "hotel", "beach", "mountains", "highway", "lake"),
+
+        GenreCategory.FOOD to s(
+            "recipe", "cooking", "food", "foodie", "chef", "baking", "bake", "pasta",
+            "dessert", "pizza", "sourdough", "biryani", "dosa", "paneer", "espresso",
+            "chai", "maggi", "kimchi", "khana", "rasoi", "खाना", "रेसिपी", "चाय", "बिरयानी", "रसोई", "मिठाई"
+        ) + w("coffee", "cafe", "cheese", "garlic", "cake", "dish", "brunch"),
+
+        GenreCategory.FASHION to s(
+            "fashion", "outfit", "outfits", "ootd", "wardrobe", "fitcheck", "streetwear",
+            "sneakers", "kurta", "saree", "lehenga", "overcoat", "blazer", "tailored",
+            "thrift", "thrifting", "kapde", "फैशन", "साड़ी", "कपड़े", "स्टाइल"
+        ) + w("style", "denim", "jacket", "trousers", "shoes", "boots", "linen"),
+
+        GenreCategory.LIFESTYLE to s(
+            "lifestyle", "skincare", "serum", "niacinamide", "sunscreen", "spf",
+            "acne", "pigmentation", "grooming", "vlog", "minimalist", "aesthetic",
+            "zindagi", "जिंदगी", "लाइफस्टाइल", "स्किनकेयर", "दिनचर्या"
+        ) + w("routine", "morning", "apartment", "bedroom", "calm", "mindful", "sleep"),
+
+        GenreCategory.MUSIC to s(
+            "music", "song", "singer", "guitar", "piano", "cello", "ableton", "beats",
+            "remix", "concert", "lyrics", "spotify", "unplugged", "acapella", "flute",
+            "tabla", "gaana", "sangeet", "गाना", "संगीत", "गायक", "गीत", "गिटार", "तबला"
+        ) + w("cover", "bollywood", "harmonies", "melody", "drums", "indie"),
+
+        GenreCategory.DANCE to s(
+            "dance", "choreography", "choreographed", "dancer", "hiphop", "ballet",
+            "bhangra", "salsa", "kathak", "garba", "moonwalk", "naach", "डांस", "नाच", "नृत्य", "कथक", "भरतनाट्यम"
+        ) + w("bboy", "sangeet", "steps", "crew", "rehearsal"),
+
+        GenreCategory.MOVIES to s(
+            "movie", "movies", "film", "cinema", "trailer", "netflix", "anime", "ghibli",
+            "director", "imax", "boxoffice", "screenplay", "फिल्म", "सिनेमा", "अभिनेता", "ट्रेलर"
+        ) + w("scene", "series", "actor", "thriller", "climax", "theatre", "episode"),
+
+        GenreCategory.MOTIVATION to s(
+            "motivation", "mindset", "discipline", "grind", "hustle", "procrastination",
+            "resilience", "mehnat", "lakshya", "प्रेरणा", "मेहनत", "लक्ष्य", "मोटिवेशन"
+        ) + w("inspire", "success", "quotes", "habits", "consistency", "focus"),
+
+        GenreCategory.ANIMALS to s(
+            "dog", "dogs", "cat", "cats", "puppy", "kitten", "kittens", "pet", "pets",
+            "wildlife", "animals", "retriever", "labrador", "parrot", "whale", "leopard",
+            "kutta", "billi", "जानवर", "पालतू", "कुत्ता", "बिल्ली", "पिल्ला", "वन्यजीव"
+        ) + w("safari", "rescue", "elephant", "peacock", "bird"),
+
+        GenreCategory.AUTOMOTIVE to s(
+            "car", "cars", "supercar", "motorcycle", "engine", "drift", "bmw", "porsche",
+            "automotive", "rotary", "himalayan", "exhaust", "gaadi", "bike",
+            "गाड़ी", "बाइक", "कार", "मोटरसाइकिल", "स्कूटर", "ऑटोमोबाइल"
+        ) + w("mileage", "suspension", "ev", "manual", "turbo", "tunnel"),
+
+        GenreCategory.PHOTOGRAPHY to s(
+            "photography", "camera", "lens", "lightroom", "photoshoot", "portrait",
+            "cinematography", "bokeh", "anamorphic", "mirrorless", "dslr",
+            "फोटोग्राफी", "कैमरा", "फोटोशूट"
+        ) + w("shutter", "exposure", "preset", "raw", "aperture", "lighting"),
+
+        GenreCategory.NEWS to s(
+            "news", "breaking", "headline", "headlines", "journalism", "isro", "rbi",
+            "parliament", "khabar", "samachar", "समाचार", "खबर", "सुर्खियां", "विधेयक"
+        ) + w("report", "update", "policy", "bulletin", "alert", "announcement"),
+
+        GenreCategory.OTHER to s(
+            "pottery", "ceramics", "ceramic", "origami", "gardening", "bonsai",
+            "crochet", "knitting", "woodworking", "carpentry", "calligraphy",
+            "terrarium", "embroidery", "chess", "horology", "oilpainting",
+            "हस्तशिल्प", "बागवानी", "कला"
+        ) + w("handmade", "diy", "resin", "craft", "canvas")
+    )
+
+    private data class CompiledRule(
+        val regex: Regex,
+        val weight: Float,
+        val label: String
+    )
+
+    private val compiledWeightedMap: Map<GenreCategory, List<CompiledRule>> by lazy {
+        weightedLexicon.mapValues { (_, rules) ->
+            rules.map { rule ->
+                val regex = if (rule.isDevanagari || rule.term.contains("_")) {
+                    Regex(Regex.escape(rule.term))
                 } else {
-                    Regex("""\b${Regex.escape(kw)}\b""")
+                    Regex("""\b${Regex.escape(rule.term)}\b""")
                 }
-                if (pattern.containsMatchIn(hashtagTokens)) weightedHits += 1.4f
-                if (pattern.containsMatchIn(captionTokens)) weightedHits += 1.0f
-                if (pattern.containsMatchIn(descTokens)) weightedHits += 0.8f
-                if (pattern.containsMatchIn(audioTokens)) weightedHits += 0.6f
+                CompiledRule(regex, rule.weight, rule.term)
             }
-            if (weightedHits >= 0.8f) {
-                val confidence = (weightedHits / 2.4f).coerceIn(0.30f, 0.96f)
-                if (confidence >= MIN_CONFIDENCE_THRESHOLD) {
-                    scores.add(GenrePrediction(category, confidence))
-                }
+        }
+    }
+
+    /**
+     * Backward-compatible entry point returning sorted top-3 GenrePrediction list.
+     */
+    fun classify(
+        metadata: ReelMetadataSnapshot,
+        creatorCategoryHistory: Map<GenreCategory, Int> = emptyMap()
+    ): List<GenrePrediction> {
+        return classifyDetailed(metadata, creatorCategoryHistory).predictions
+    }
+
+    /**
+     * Full 5-layer hybrid classification returning calibrated confidence, provenance, and coverage.
+     */
+    fun classifyDetailed(
+        metadata: ReelMetadataSnapshot,
+        creatorCategoryHistory: Map<GenreCategory, Int> = emptyMap()
+    ): ClassificationResult {
+        val coverage = if (metadata.metadataCoverage > 0f) {
+            metadata.metadataCoverage
+        } else {
+            MetadataExtractor.computeCoverage(metadata)
+        }
+
+        val norm = TextNormalizer.normalizeSnapshot(
+            caption = metadata.caption,
+            hashtags = metadata.hashtags,
+            rawHashtags = metadata.rawHashtags,
+            audioTitle = metadata.audioTitle,
+            audioArtist = metadata.audioArtist,
+            descriptions = metadata.accessibleDescriptions
+        )
+
+        val keywordScores = scoreKeywords(norm)
+        val semanticScores = SemanticTextClassifier.score(norm.combinedCleanText)
+
+        val combinedScores = mutableMapOf<GenreCategory, Float>()
+        val matchedSignals = mutableMapOf<GenreCategory, MutableList<String>>()
+
+        for (cat in GenreCategory.entries) {
+            if (cat == GenreCategory.UNKNOWN) continue
+            val kw = keywordScores[cat]?.score ?: 0f
+            val sem = semanticScores[cat] ?: 0f
+            val semanticBoost = if (sem >= MIN_SEMANTIC_SOLO_SCORE || kw > 0f) sem * 3.4f else 0f
+            val total = kw + semanticBoost
+            if (total > 0f) {
+                combinedScores[cat] = total
+                val list = matchedSignals.getOrPut(cat) { mutableListOf() }
+                keywordScores[cat]?.terms?.let { list.addAll(it) }
+                if (semanticBoost > 0f) list.add("semantic:${"%.2f".format(sem)}")
             }
         }
 
-        if (scores.isEmpty()) {
-            return listOf(GenrePrediction(GenreCategory.UNKNOWN, 0f))
+        // Disambiguation guards for cross-domain technical tutorials & news
+        val progScore = combinedScores[GenreCategory.PROGRAMMING] ?: 0f
+        val aiScore = combinedScores[GenreCategory.ARTIFICIAL_INTELLIGENCE] ?: 0f
+        if (progScore >= 1.5f || aiScore >= 1.5f) {
+            combinedScores[GenreCategory.EDUCATION]?.let { edu ->
+                combinedScores[GenreCategory.EDUCATION] = (edu * 0.45f)
+            }
+        }
+        val bestDirectCat = combinedScores.maxByOrNull { it.value }
+        val strongestDirectScore = bestDirectCat?.value ?: 0f
+
+        // Layer D: Safe Local Creator Category History (only when current evidence is sparse/weak)
+        var usedCreatorHistory = false
+        if (strongestDirectScore < MIN_COMBINED_ACCEPT_SCORE) {
+            val historyAssist = evaluateSafeCreatorHistory(creatorCategoryHistory)
+            if (historyAssist != null) {
+                val (histCat, histWeight) = historyAssist
+                combinedScores[histCat] = (combinedScores[histCat] ?: 0f) + histWeight
+                matchedSignals.getOrPut(histCat) { mutableListOf() }.add("creator_history")
+                usedCreatorHistory = true
+            }
         }
 
-        return scores.sortedByDescending { it.confidence }.take(3)
+        val accepted = combinedScores.entries
+            .filter { (cat, sc) ->
+                val sem = semanticScores[cat] ?: 0f
+                val kw = keywordScores[cat]?.score ?: 0f
+                sc >= MIN_COMBINED_ACCEPT_SCORE ||
+                    (sem >= MIN_SEMANTIC_SOLO_SCORE && sc >= 0.65f) ||
+                    (usedCreatorHistory && kw == 0f && sc >= 0.55f)
+            }
+            .sortedByDescending { it.value }
+            .take(3)
+
+        if (accepted.isEmpty()) {
+            val unknownReason = if (norm.hasOnlyGenericTags || norm.combinedCleanText.isBlank()) {
+                "Insufficient or generic viral metadata"
+            } else {
+                "Ambiguous text below threshold"
+            }
+            return ClassificationResult(
+                predictions = listOf(GenrePrediction(GenreCategory.UNKNOWN, 0f, unknownReason)),
+                primaryCategory = GenreCategory.UNKNOWN,
+                secondaryCategories = emptyList(),
+                confidence = 0f,
+                evidenceType = "insufficient_metadata",
+                metadataCoverage = coverage,
+                classifierVersion = CLASSIFIER_VERSION,
+                source = ClassificationSource.INSUFFICIENT_METADATA,
+                matchedSignals = emptyList()
+            )
+        }
+
+        val predictions = accepted.map { (cat, rawScore) ->
+            val maxCap = if (usedCreatorHistory && (keywordScores[cat]?.score ?: 0f) < 0.5f) 0.58f else 0.96f
+            // Smooth calibrated mapping
+            val cal = (rawScore / (rawScore + 1.45f) * 1.15f).coerceIn(0.32f, maxCap)
+            val sigList = matchedSignals[cat].orEmpty().distinct().take(5)
+            GenrePrediction(cat, cal, sigList.joinToString(", "))
+        }
+
+        val primary = predictions.first()
+        val secondaries = predictions.drop(1).map { it.category }
+        val source = if (usedCreatorHistory) {
+            ClassificationSource.HYBRID_WITH_CREATOR_HISTORY
+        } else {
+            ClassificationSource.KEYWORD_AND_SEMANTIC
+        }
+        val evType = when {
+            usedCreatorHistory -> "creator_history_assist"
+            keywordScores.containsKey(primary.category) && (semanticScores[primary.category] ?: 0f) > 0f -> "keyword+semantic"
+            keywordScores.containsKey(primary.category) -> "weighted_keywords"
+            else -> "semantic_concepts"
+        }
+
+        return ClassificationResult(
+            predictions = predictions,
+            primaryCategory = primary.category,
+            secondaryCategories = secondaries,
+            confidence = primary.confidence,
+            evidenceType = evType,
+            metadataCoverage = coverage,
+            classifierVersion = CLASSIFIER_VERSION,
+            source = source,
+            matchedSignals = matchedSignals[primary.category].orEmpty().distinct().take(6)
+        )
+    }
+
+    /**
+     * Layer D safety check:
+     * Only assists when creator has >= 4 reliable prior observations and >= 55% dominance.
+     */
+    private fun evaluateSafeCreatorHistory(
+        history: Map<GenreCategory, Int>
+    ): Pair<GenreCategory, Float>? {
+        val valid = history.filterKeys { it != GenreCategory.UNKNOWN && it != GenreCategory.OTHER }
+        val total = valid.values.sum()
+        if (total < CREATOR_HISTORY_MIN_OBSERVATIONS) return null
+        val top = valid.maxByOrNull { it.value } ?: return null
+        val dominance = top.value.toFloat() / total.toFloat()
+        if (dominance < CREATOR_HISTORY_MIN_DOMINANCE) return null
+        return top.key to 0.78f
+    }
+
+    private data class KeywordHit(val score: Float, val terms: List<String>)
+
+    private fun scoreKeywords(norm: TextNormalizer.NormalizedMetadata): Map<GenreCategory, KeywordHit> {
+        val out = mutableMapOf<GenreCategory, KeywordHit>()
+        for ((cat, rules) in compiledWeightedMap) {
+            var score = 0f
+            val hits = mutableListOf<String>()
+            for (rule in rules) {
+                var termMatched = false
+                if (norm.normalizedHashtagText.isNotEmpty() && rule.regex.containsMatchIn(norm.normalizedHashtagText)) {
+                    score += rule.weight * 1.35f
+                    termMatched = true
+                }
+                if (norm.normalizedCaptionText.isNotEmpty() && rule.regex.containsMatchIn(norm.normalizedCaptionText)) {
+                    score += rule.weight
+                    termMatched = true
+                }
+                if (norm.normalizedAudioDescText.isNotEmpty() && rule.regex.containsMatchIn(norm.normalizedAudioDescText)) {
+                    score += rule.weight * 0.75f
+                    termMatched = true
+                }
+                if (termMatched) hits.add(rule.label)
+            }
+            if (score > 0f) {
+                out[cat] = KeywordHit(score, hits)
+            }
+        }
+        return out
+    }
+
+    // --- Evaluation helpers for Layer A+B vs Layer C ablation benchmarking ---
+
+    fun classifyKeywordLayerOnly(metadata: ReelMetadataSnapshot): GenrePrediction {
+        val norm = TextNormalizer.normalizeSnapshot(
+            caption = metadata.caption,
+            hashtags = metadata.hashtags,
+            rawHashtags = metadata.rawHashtags,
+            audioTitle = metadata.audioTitle,
+            audioArtist = metadata.audioArtist,
+            descriptions = metadata.accessibleDescriptions
+        )
+        val kwScores = scoreKeywords(norm).mapValues { it.value.score }.toMutableMap()
+        if ((kwScores[GenreCategory.PROGRAMMING] ?: 0f) >= 1.5f || (kwScores[GenreCategory.ARTIFICIAL_INTELLIGENCE] ?: 0f) >= 1.5f) {
+            kwScores[GenreCategory.EDUCATION]?.let { kwScores[GenreCategory.EDUCATION] = it * 0.45f }
+        }
+        val top = kwScores.entries.filter { it.value >= 1.0f }.maxByOrNull { it.value }
+            ?: return GenrePrediction(GenreCategory.UNKNOWN, 0f)
+        val conf = (top.value / (top.value + 1.45f) * 1.15f).coerceIn(0.32f, 0.96f)
+        return GenrePrediction(top.key, conf)
+    }
+
+    fun classifySemanticLayerOnly(metadata: ReelMetadataSnapshot): GenrePrediction {
+        val norm = TextNormalizer.normalizeSnapshot(
+            caption = metadata.caption,
+            hashtags = metadata.hashtags,
+            rawHashtags = metadata.rawHashtags,
+            audioTitle = metadata.audioTitle,
+            audioArtist = metadata.audioArtist,
+            descriptions = metadata.accessibleDescriptions
+        )
+        val sem = SemanticTextClassifier.score(norm.combinedCleanText)
+        val top = sem.entries.filter { it.value >= 0.16f }.maxByOrNull { it.value }
+            ?: return GenrePrediction(GenreCategory.UNKNOWN, 0f)
+        val conf = (top.value * 2.2f).coerceIn(0.30f, 0.92f)
+        return GenrePrediction(top.key, conf)
     }
 }

@@ -10,6 +10,7 @@ enum class GenreCategory(val displayName: String) {
     GAMING("Gaming"),
     TECHNOLOGY("Technology"),
     ARTIFICIAL_INTELLIGENCE("Artificial Intelligence"),
+    PROGRAMMING("Programming"),
     EDUCATION("Education"),
     BUSINESS("Business"),
     FINANCE("Finance"),
@@ -26,5 +27,12 @@ enum class GenreCategory(val displayName: String) {
     PHOTOGRAPHY("Photography"),
     NEWS("News"),
     OTHER("Other"),
-    UNKNOWN("Unknown")
+    UNKNOWN("Unknown");
+
+    companion object {
+        fun fromStorageKey(raw: String?): GenreCategory {
+            if (raw.isNullOrBlank()) return UNKNOWN
+            return entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) } ?: UNKNOWN
+        }
+    }
 }

@@ -1,6 +1,7 @@
 package com.reelwrapped.app.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,14 +12,18 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -33,13 +38,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.reelwrapped.app.analytics.WrappedRecapSummary
 import com.reelwrapped.app.data.local.DailyStatEntity
-import com.reelwrapped.app.data.local.InstagramProfileEntity
 import com.reelwrapped.app.data.local.NameCountTuple
 import com.reelwrapped.app.data.local.RecognizedReelEntity
 import com.reelwrapped.app.data.local.TrackingSessionEntity
-import com.reelwrapped.app.ui.AnalyticsScope
-import com.reelwrapped.app.ui.theme.RWColors
+import com.reelwrapped.app.domain.model.GenreCategory
+import com.reelwrapped.app.ui.theme.CalendarHeatmapCard
+import com.reelwrapped.app.ui.theme.HourlyDistributionChart
 import com.reelwrapped.app.ui.theme.RWSpacing
+import com.reelwrapped.app.ui.theme.ThemedBarChart
+import com.reelwrapped.app.ui.theme.ThemedCard
+import com.reelwrapped.app.ui.theme.ThemedEmptyState
+import com.reelwrapped.app.ui.theme.ThemedLineChart
+import com.reelwrapped.app.ui.theme.WrappizTheme
+import java.text.NumberFormat
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -54,9 +65,6 @@ private enum class InsightsRange(val label: String, val days: Long) {
 
 @Composable
 fun InsightsScreen(
-    profiles: List<InstagramProfileEntity>,
-    analyticsScope: AnalyticsScope,
-    onSelectAnalyticsScope: (AnalyticsScope) -> Unit,
     dailyStats: List<DailyStatEntity>,
     sessions: List<TrackingSessionEntity>,
     recentReels: List<RecognizedReelEntity>,
@@ -64,41 +72,51 @@ fun InsightsScreen(
     topAudio: List<NameCountTuple>,
     topGenres: List<NameCountTuple>,
     recap: WrappedRecapSummary,
-    onAssignSessionToProfile: (TrackingSessionEntity, String?) -> Unit
+    onCorrectReelCategory: (Long, GenreCategory) -> Unit = { _, _ -> }
 ) {
     var selectedRange by remember { mutableStateOf(InsightsRange.WEEKLY) }
+    var showCorrections by remember { mutableStateOf(false) }
+    var editingReel by remember { mutableStateOf<RecognizedReelEntity?>(null) }
     val cutoffDate = LocalDate.now().minusDays(selectedRange.days - 1).toString()
     val filteredDays = dailyStats.filter { it.dateIso >= cutoffDate }
     val totalReels = filteredDays.sumOf { it.totalTransitions }
     val totalMins = filteredDays.sumOf { it.totalDurationMs } / 60000L
+    val activeDaysInWindow = filteredDays.count { it.totalTransitions > 0 }.coerceAtLeast(1)
+    val windowAvgPerDay = if (filteredDays.any { it.totalTransitions > 0 }) totalReels / activeDaysInWindow else 0
     val longestSessionMins = sessions
         .filter { it.endedAtMs != null && it.endedAtMs >= it.startedAtMs }
         .maxOfOrNull { (it.endedAtMs!! - it.startedAtMs) / 60000L } ?: 0L
+
+    val c = WrappizTheme.colors
+    val s = WrappizTheme.shapes
+    val ty = WrappizTheme.typography
+    val nf = remember { NumberFormat.getIntegerInstance() }
 
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = RWSpacing.md),
-        verticalArrangement = Arrangement.spacedBy(RWSpacing.lg)
+        verticalArrangement = Arrangement.spacedBy(RWSpacing.md)
     ) {
         item {
-            Spacer(Modifier.height(RWSpacing.sm))
-            Text("Insights", style = MaterialTheme.typography.headlineMedium)
-            Spacer(Modifier.height(8.dp))
-            AnalyticsScopeFilterBar(
-                profiles = profiles,
-                selectedScope = analyticsScope,
-                onSelectScope = onSelectAnalyticsScope
+            Spacer(Modifier.height(RWSpacing.xs))
+            Text("Insights", style = MaterialTheme.typography.headlineMedium, color = c.textPrimary)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Estimated scrolling duration is derived from visible Instagram Reels foreground sessions. WrappiZ does not analyse video pixels or audio waveforms.",
+                fontFamily = ty.bodyFontFamily,
+                fontSize = 11.sp,
+                color = c.textSecondary
             )
             if (recap.hasLegacyContaminatedWarning || recap.includesImportedData) {
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(4.dp))
                 Text(
                     text = buildString {
-                        if (recap.hasLegacyContaminatedWarning) append("Includes pre-update historical data marked LEGACY_HISTORICAL. ")
+                        if (recap.hasLegacyContaminatedWarning) append("Includes historical tracked records. ")
                         if (recap.includesImportedData) append("Includes user-imported Instagram archive history.")
                     },
                     fontSize = 11.sp,
-                    color = RWColors.Accent
+                    color = c.accentText
                 )
             }
             Spacer(Modifier.height(10.dp))
@@ -107,46 +125,117 @@ fun InsightsScreen(
                     val active = range == selectedRange
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(if (active) RWColors.Primary else RWColors.Surface)
+                            .clip(RoundedCornerShape(s.chipCornerDp))
+                            .background(if (active) c.primary else c.surface)
+                            .border(1.dp, if (active) c.primary else c.border, RoundedCornerShape(s.chipCornerDp))
                             .clickable { selectedRange = range }
                             .padding(horizontal = 16.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = range.label,
                             fontSize = 13.sp,
+                            fontFamily = ty.labelFontFamily,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (active) Color(0xFF0D0D10) else RWColors.TextSecondary
+                            color = if (active) c.onPrimary else c.textSecondary
                         )
                     }
                 }
             }
         }
 
-        // Summary Row
+        // Core Overview Metrics
         item {
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                MetricCol("REELS", "$totalReels", RWColors.TextPrimary)
-                MetricCol("DURATION", "${totalMins}m", RWColors.Secondary)
-                MetricCol("LONGEST", "${longestSessionMins}m", RWColors.Primary)
-                MetricCol("PEAK HOUR", recap.scrollDna.peakHour24?.let { "${it}:00" } ?: "—", RWColors.Accent)
+            ThemedCard {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        MetricCol("REELS (${selectedRange.label})", nf.format(totalReels), c.textPrimary)
+                        MetricCol("EST. SCROLLING", "${nf.format(totalMins)}m", c.accentText)
+                        MetricCol("AVG/ACTIVE DAY", nf.format(windowAvgPerDay), c.primary)
+                    }
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        MetricCol("PEAK HOUR", recap.scrollDna.peakHour24?.let { "${it}:00" } ?: "—", c.textPrimary)
+                        MetricCol("LONGEST SESSION", "${longestSessionMins}m", c.secondary)
+                        MetricCol("CONSISTENCY", "${recap.consistencyPercent}%", c.primary)
+                    }
+                }
             }
         }
 
-        // Top Content Categories
+        // Rounded Daily Bar Chart (inspectable + Reels/Duration toggle)
         item {
-            HorizontalDivider(color = RWColors.Divider)
-            Spacer(Modifier.height(RWSpacing.md))
-            Text("CONTENT CATEGORIES", style = MaterialTheme.typography.labelSmall, color = RWColors.Primary)
-            Spacer(Modifier.height(10.dp))
+            ThemedCard {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("DAILY ACTIVITY BARS", style = MaterialTheme.typography.labelSmall, color = c.accentText)
+                    ThemedBarChart(filteredDays.take(7).reversed(), "Watch Reels to unlock daily breakdown.", allowDurationToggle = true)
+                }
+            }
+        }
+
+        // Daily Trajectory Line Chart
+        item {
+            ThemedLineChart(filteredDays, "At least 1 tracked day needed to plot trend.")
+        }
+
+        // 28-Day Calendar Heatmap
+        item {
+            CalendarHeatmapCard(dailyStats)
+        }
+
+        // Hourly Activity Distribution
+        item {
+            HourlyDistributionChart(recap.scrollDna.hourlyDistribution)
+        }
+
+        // Category Rankings
+        item {
+            HorizontalDivider(color = c.divider)
+            Spacer(Modifier.height(RWSpacing.sm))
+            Text("OBSERVED CONTENT CATEGORIES (METADATA)", style = MaterialTheme.typography.labelSmall, color = c.accentText)
+            Spacer(Modifier.height(4.dp))
+            if (recap.totalTransitions > 0) {
+                Text(
+                    text = "${recap.totalTransitions} Reel appearances detected. ${recap.classifiedAppearancesCount} classified using available captions and hashtags. ${recap.unclassifiedAppearancesCount} could not be classified.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.textSecondary
+                )
+                Spacer(Modifier.height(8.dp))
+            }
+            val breakdown = recap.topCategoriesBreakdown
             val validGenres = topGenres.filter { it.name != "UNKNOWN" }
-            if (validGenres.isEmpty()) {
-                EmptyMetadataNote("No classified genres yet. Categories appear automatically as captions, hashtags, or audio metadata are observed.")
+            if (breakdown.isEmpty() && validGenres.isEmpty()) {
+                ThemedEmptyState(
+                    title = "No classified categories yet",
+                    subtitle = "Missing metadata never prevents Reel counting. Categories populate when Instagram exposes captions or hashtags."
+                )
+            } else if (breakdown.isNotEmpty()) {
+                val maxG = breakdown.maxOf { it.appearances }.coerceAtLeast(1)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    breakdown.take(6).forEach { stat ->
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            RankedBarRow(label = stat.displayLabel, count = stat.appearances, maxCount = maxG, color = c.primary)
+                            Text(
+                                text = "${stat.percentOfClassified}% of classified · ${stat.percentOfAllDetected}% of all detected",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.textSecondary
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Pattern over time: ${recap.algorithmEvolutionNote}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.textSecondary
+                    )
+                }
             } else {
                 val maxG = validGenres.maxOf { it.count }.coerceAtLeast(1)
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     validGenres.take(5).forEach { g ->
-                        RankedBarRow(label = g.name, count = g.count, maxCount = maxG, color = RWColors.Primary)
+                        RankedBarRow(
+                            label = GenreCategory.fromStorageKey(g.name).displayName,
+                            count = g.count,
+                            maxCount = maxG,
+                            color = c.primary
+                        )
                     }
                 }
             }
@@ -154,104 +243,229 @@ fun InsightsScreen(
 
         // Top Creators
         item {
-            HorizontalDivider(color = RWColors.Divider)
-            Spacer(Modifier.height(RWSpacing.md))
-            Text("TOP CREATORS", style = MaterialTheme.typography.labelSmall, color = RWColors.Secondary)
-            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = c.divider)
+            Spacer(Modifier.height(RWSpacing.sm))
+            Text("MOST OBSERVED CREATORS", style = MaterialTheme.typography.labelSmall, color = c.secondary)
+            Spacer(Modifier.height(8.dp))
             if (topCreators.isEmpty()) {
-                EmptyMetadataNote("No creator handles extracted yet. Handles appear when Instagram exposes visible creator labels.")
+                ThemedEmptyState(
+                    title = "No creator handles observed yet",
+                    subtitle = "Creator handles only appear when visibly exposed in Instagram UI metadata."
+                )
             } else {
                 val maxC = topCreators.maxOf { it.count }.coerceAtLeast(1)
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    topCreators.take(5).forEach { c ->
-                        RankedBarRow(label = "@${c.name}", count = c.count, maxCount = maxC, color = RWColors.Secondary)
+                    topCreators.take(5).forEach { cr ->
+                        RankedBarRow(label = "@${cr.name}", count = cr.count, maxCount = maxC, color = c.secondary)
                     }
                 }
             }
         }
 
-        // Top Audio
+        // Top Audio Metadata
         item {
-            HorizontalDivider(color = RWColors.Divider)
-            Spacer(Modifier.height(RWSpacing.md))
-            Text("TOP AUDIO (METADATA)", style = MaterialTheme.typography.labelSmall, color = RWColors.Accent)
-            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = c.divider)
+            Spacer(Modifier.height(RWSpacing.sm))
+            Text("OBSERVED AUDIO LABELS", style = MaterialTheme.typography.labelSmall, color = c.accentText)
+            Spacer(Modifier.height(8.dp))
             if (topAudio.isEmpty()) {
-                EmptyMetadataNote("No audio metadata extracted yet.")
+                ThemedEmptyState(
+                    title = "No audio metadata yet",
+                    subtitle = "Audio titles populate when Instagram exposes visible track labels."
+                )
             } else {
                 val maxA = topAudio.maxOf { it.count }.coerceAtLeast(1)
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     topAudio.take(5).forEach { a ->
-                        RankedBarRow(label = a.name, count = a.count, maxCount = maxA, color = RWColors.Accent)
+                        RankedBarRow(label = a.name, count = a.count, maxCount = maxA, color = c.wrappedAccent)
                     }
                 }
             }
         }
 
-        // Viewing History & Unassigned/Misattributed Session Reassignment
+        // Session Duration Breakdown & History
         item {
-            HorizontalDivider(color = RWColors.Divider)
-            Spacer(Modifier.height(RWSpacing.md))
-            Text("SESSION HISTORY & ATTRIBUTION", style = MaterialTheme.typography.labelSmall, color = RWColors.Primary)
+            HorizontalDivider(color = c.divider)
+            Spacer(Modifier.height(RWSpacing.sm))
+            Text("RECENT VIEWING SESSIONS", style = MaterialTheme.typography.labelSmall, color = c.primary)
             Spacer(Modifier.height(8.dp))
             if (sessions.isEmpty()) {
-                EmptyMetadataNote("No sessions recorded in this scope yet.")
+                ThemedEmptyState(title = "No sessions yet", subtitle = "Open Instagram Reels to record your first session.")
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     sessions.take(10).forEach { sess ->
-                        SessionAttributionRow(
-                            session = sess,
-                            profiles = profiles,
-                            onReassign = { targetId -> onAssignSessionToProfile(sess, targetId) }
-                        )
+                        SessionSummaryRow(session = sess)
                     }
                 }
             }
         }
 
-        // Metadata Recognition Coverage
+        // Metadata Coverage Honesty Card
         item {
-            HorizontalDivider(color = RWColors.Divider)
-            Spacer(Modifier.height(RWSpacing.md))
-            Text("METADATA RECOGNITION COVERAGE", style = MaterialTheme.typography.labelSmall)
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "Based on ${recentReels.size} tracked Reel records · Creator ${recap.coverage.creatorCoveragePercent}% · Caption ${recap.coverage.captionCoveragePercent}% · Audio ${recap.coverage.audioCoveragePercent}% · Genre ${recap.coverage.genreCoveragePercent}%",
-                style = MaterialTheme.typography.bodyMedium
-            )
+            ThemedCard {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("METADATA COVERAGE & LOCAL CORRECTIONS", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
+                    Text(
+                        text = "Across ${recentReels.size} metadata records · Classified ${recap.classifiedAppearancesCount}/${recap.totalTransitions} appearances · Creator ${recap.coverage.creatorCoveragePercent}% · Caption ${recap.coverage.captionCoveragePercent}% · Audio ${recap.coverage.audioCoveragePercent}% · Category ${recap.coverage.genreCoveragePercent}%",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = c.textSecondary
+                    )
+                    if (recentReels.isNotEmpty()) {
+                        OutlinedButton(onClick = { showCorrections = !showCorrections }) {
+                            Text(if (showCorrections) "Hide Observed Reel Classifications" else "Review / Correct Observed Categories")
+                        }
+                    }
+                    if (showCorrections) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            recentReels.take(15).forEach { reel ->
+                                val genreLabel = GenreCategory.fromStorageKey(reel.primaryGenre).displayName
+                                val snippet = reel.captionSnippet?.take(72)
+                                    ?: reel.creatorUsername?.let { "@$it" }
+                                    ?: reel.audioLabel
+                                    ?: "No caption or creator metadata"
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(c.background)
+                                        .border(1.dp, c.border, RoundedCornerShape(10.dp))
+                                        .clickable { editingReel = reel }
+                                        .padding(10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = snippet,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = c.textPrimary
+                                        )
+                                        val confPct = (reel.detectionConfidence * 100f).toInt().coerceIn(0, 100)
+                                        val suffix = if (reel.userCorrected) " · User Corrected" else " · ${confPct}% (${reel.classificationSource})"
+                                        Text(
+                                            text = "$genreLabel$suffix",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (reel.userCorrected) c.primary else c.textSecondary
+                                        )
+                                    }
+                                    Text("Edit", style = MaterialTheme.typography.labelSmall, color = c.primary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(RWSpacing.lg))
         }
+    }
+
+    editingReel?.let { target ->
+        AlertDialog(
+            onDismissRequest = { editingReel = null },
+            title = { Text("Correct Reel Category") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = target.captionSnippet ?: target.creatorUsername?.let { "@$it" } ?: "Observed Reel #${target.id}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = c.textSecondary
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(
+                        onClick = {
+                            onCorrectReelCategory(target.id, GenreCategory.UNKNOWN)
+                            editingReel = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Mark as Unknown / Remove Category")
+                    }
+                    GenreCategory.entries
+                        .filter { it != GenreCategory.UNKNOWN }
+                        .forEach { cat ->
+                            val isSelected = target.primaryGenre.equals(cat.name, ignoreCase = true)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isSelected) c.heroBackground else c.surface)
+                                    .clickable {
+                                        onCorrectReelCategory(target.id, cat)
+                                        editingReel = null
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(cat.displayName, color = c.textPrimary, style = MaterialTheme.typography.bodyMedium)
+                                if (isSelected) Text("Selected", color = c.primary, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { editingReel = null }) {
+                    Text("Close")
+                }
+            }
+        )
     }
 }
 
 @Composable
 private fun MetricCol(label: String, value: String, color: Color) {
     Column {
-        Text(label, style = MaterialTheme.typography.labelSmall)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = WrappizTheme.colors.textSecondary)
         Spacer(Modifier.height(4.dp))
-        Text(value, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = color)
+        Text(
+            text = value,
+            fontFamily = WrappizTheme.typography.statisticsFontFamily,
+            fontSize = 20.sp,
+            fontWeight = FontWeight.Bold,
+            color = color
+        )
     }
 }
 
 @Composable
 private fun RankedBarRow(label: String, count: Int, maxCount: Int, color: Color) {
+    val c = WrappizTheme.colors
+    val ty = WrappizTheme.typography
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(label, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = RWColors.TextPrimary, modifier = Modifier.weight(1f))
-            Text("${count}x", fontSize = 13.sp, color = RWColors.TextSecondary)
+            Text(
+                text = label,
+                fontFamily = ty.resolveBodyFont(label),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = c.textPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${NumberFormat.getIntegerInstance().format(count)}x",
+                fontFamily = ty.statisticsFontFamily,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = c.textSecondary
+            )
         }
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(6.dp)
-                .clip(RoundedCornerShape(3.dp))
-                .background(RWColors.Surface)
+                .height(8.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(c.divider.copy(alpha = 0.5f))
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth((count.toFloat() / maxCount).coerceIn(0.08f, 1f))
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(3.dp))
+                    .clip(RoundedCornerShape(4.dp))
                     .background(color)
             )
         }
@@ -259,80 +473,44 @@ private fun RankedBarRow(label: String, count: Int, maxCount: Int, color: Color)
 }
 
 @Composable
-private fun EmptyMetadataNote(message: String) {
-    Text(
-        text = message,
-        style = MaterialTheme.typography.bodyMedium,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(RWColors.Surface)
-            .padding(14.dp)
-    )
-}
-
-@Composable
-private fun SessionAttributionRow(
-    session: TrackingSessionEntity,
-    profiles: List<InstagramProfileEntity>,
-    onReassign: (String?) -> Unit
-) {
-    var expanded by remember { mutableStateOf(false) }
-    val owner = session.profileId?.let { id -> profiles.firstOrNull { it.id == id } }
+private fun SessionSummaryRow(session: TrackingSessionEntity) {
+    val c = WrappizTheme.colors
+    val ty = WrappizTheme.typography
     val dateStr = remember(session.startedAtMs) {
         Instant.ofEpochMilli(session.startedAtMs)
             .atZone(ZoneId.systemDefault())
             .format(DateTimeFormatter.ofPattern("MMM d, HH:mm"))
     }
-    val durMins = ((session.endedAtMs ?: session.startedAtMs) - session.startedAtMs).coerceAtLeast(0L) / 60000L
+    val durSecs = (((session.endedAtMs ?: session.startedAtMs) - session.startedAtMs).coerceAtLeast(0L) / 1000L)
+    val durLabel = if (durSecs >= 60L) "${durSecs / 60L}m est." else "${durSecs}s est."
 
-    Box {
+    ThemedCard {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
-                .background(RWColors.Surface)
-                .clickable { expanded = true }
-                .padding(horizontal = 12.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "$dateStr · ${session.reelCount} Reels · ${durMins}m",
+                    text = "$dateStr · ${session.reelCount} Reels · $durLabel",
+                    fontFamily = ty.bodyFontFamily,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = RWColors.TextPrimary
+                    color = c.textPrimary
                 )
                 Text(
-                    text = if (owner != null) "@${owner.username} (${session.attributionStatus})" else "Unassigned (${session.dataQualityFlag})",
+                    text = session.dataQualityFlag,
+                    fontFamily = ty.labelFontFamily,
                     fontSize = 11.sp,
-                    color = if (owner == null) RWColors.Accent else RWColors.TextSecondary
+                    color = c.textSecondary
                 )
             }
-            Text("Assign", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = RWColors.Primary)
-        }
-
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            containerColor = RWColors.SurfaceElevated
-        ) {
-            profiles.forEach { p ->
-                DropdownMenuItem(
-                    text = { Text("${p.displayName} (@${p.username})", color = RWColors.TextPrimary) },
-                    onClick = {
-                        expanded = false
-                        onReassign(p.id)
-                    }
-                )
-            }
-            DropdownMenuItem(
-                text = { Text("Mark Unassigned", color = RWColors.Accent) },
-                onClick = {
-                    expanded = false
-                    onReassign(null)
-                }
+            Text(
+                text = "${session.reelCount}x",
+                fontFamily = ty.statisticsFontFamily,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = c.primary
             )
         }
     }

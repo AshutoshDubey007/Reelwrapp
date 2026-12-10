@@ -3,18 +3,31 @@ package com.reelwrapped.app.analytics
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.net.Uri
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
 import androidx.core.content.FileProvider
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.toColorInt
+import androidx.core.graphics.withTranslation
+import com.reelwrapped.app.ui.theme.FontRegistry
+import com.reelwrapped.app.ui.theme.HeroStyle
+import com.reelwrapped.app.ui.theme.ThemeId
+import com.reelwrapped.app.ui.theme.ThemeRegistry
+import com.reelwrapped.app.ui.theme.toHexRgb
 import java.io.File
 import java.io.FileOutputStream
+import java.text.NumberFormat
 
 /**
- * Renders a shareable 1080x1350 PNG recap card from real tracked WrappedRecapSummary data
- * for sharing to Instagram Stories, WhatsApp, or the Android share sheet.
+ * Renders shareable PNG recap cards (both 1080x1350 and 1080x1920 9:16 Stories) from real
+ * tracked WrappedRecapSummary data using the active export theme's bundled TTF typography and
+ * automatic Devanagari fallback for Hindi/Hinglish text.
  */
 object RecapShareCardGenerator {
 
@@ -22,89 +35,202 @@ object RecapShareCardGenerator {
         context: Context,
         recap: WrappedRecapSummary,
         includeCreatorHandle: Boolean,
-        includeAccountUsername: Boolean = false
+        includeAccountUsername: Boolean = false,
+        exportThemeId: ThemeId = ThemeRegistry.defaultThemeId,
+        isDarkVariant: Boolean? = null,
+        aspectNineSixteen: Boolean = false
     ): Uri {
-        val width = 1080
-        val height = 1350
-        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-
-        // Dark charcoal background with subtle electric purple/magenta accent bar
-        val bgPaint = Paint().apply {
-            color = Color.parseColor("#0E0E12")
-        }
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
-
-        val accentPaint = Paint().apply {
-            shader = LinearGradient(
-                0f, 0f, width.toFloat(), 0f,
-                Color.parseColor("#8B5CF6"),
-                Color.parseColor("#EC4899"),
-                Shader.TileMode.CLAMP
-            )
-        }
-        canvas.drawRect(0f, 0f, width.toFloat(), 18f, accentPaint)
-
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 68f
-            isFakeBoldText = true
-        }
-        val subtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#8B5CF6")
-            textSize = 32f
-        }
-        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#9CA3AF")
-            textSize = 26f
-        }
-        val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            textSize = 54f
-            isFakeBoldText = true
-        }
-
-        canvas.drawText("ReelWrapped", 80f, 130f, titlePaint)
-        val rangeLine = if (includeAccountUsername && !recap.accountLabel.isNullOrBlank()) {
-            "${recap.accountLabel} · ${recap.trackedDateRange}"
-        } else {
-            "Range: ${recap.trackedDateRange}"
-        }
-        canvas.drawText(rangeLine, 80f, 185f, subtitlePaint)
-
-        var y = 310f
-        fun drawStat(label: String, value: String) {
-            canvas.drawText(label, 80f, y, labelPaint)
-            canvas.drawText(value, 80f, y + 58f, valuePaint)
-            y += 150f
-        }
-
-        drawStat("REELS DETECTED", "${recap.totalTransitions} Reels · ${recap.totalDurationMinutes} min")
-        drawStat("REEL PERSONALITY", recap.reelPersonality)
-        drawStat("TOP GENRE", recap.topGenre ?: "Not enough data")
-        if (includeCreatorHandle) {
-            drawStat("TOP CREATOR", recap.topCreator?.let { "@$it" } ?: "Not enough data")
-        }
-        drawStat("AUDIO ERA", recap.audioEra.topAudioLabel ?: "No audio metadata yet")
-        drawStat("ALGORITHM EVOLUTION", recap.algorithmEvolutionNote.take(36))
-
-        val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#F97316")
-            textSize = 26f
-        }
-        canvas.drawText("Generated on-device · Metadata-only · No screen recording", 80f, 1270f, footerPaint)
-
-        val outDir = File(context.cacheDir, "recaps").apply { mkdirs() }
-        val outFile = File(outDir, "reelwrapped_recap.png")
-        FileOutputStream(outFile).use { fos ->
-            bitmap.compress(Bitmap.CompressFormat.PNG, 95, fos)
-        }
-        bitmap.recycle()
-
+        val outFile = renderPngFile(
+            context = context,
+            recap = recap,
+            includeCreatorHandle = includeCreatorHandle,
+            includeAccountUsername = includeAccountUsername,
+            exportThemeId = exportThemeId,
+            isDarkVariant = isDarkVariant,
+            aspectNineSixteen = aspectNineSixteen
+        )
         return FileProvider.getUriForFile(
             context,
             "${context.packageName}.fileprovider",
             outFile
         )
+    }
+
+    internal fun renderPngFile(
+        context: Context,
+        recap: WrappedRecapSummary,
+        includeCreatorHandle: Boolean,
+        includeAccountUsername: Boolean = false,
+        exportThemeId: ThemeId = ThemeRegistry.defaultThemeId,
+        isDarkVariant: Boolean? = null,
+        aspectNineSixteen: Boolean = false
+    ): File {
+        val width = 1080
+        val height = if (aspectNineSixteen) 1920 else 1350
+        val bitmap = createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+
+        val def = ThemeRegistry.get(exportThemeId)
+        val useDark = isDarkVariant ?: def.signatureIsDark
+        val c = def.resolveColors(useDark)
+
+        val isSunsetLight = def.id == ThemeId.SUNSET_SOCIAL && !useDark
+        val bgInt = (if (isSunsetLight) c.wrappedBackground else c.background).toHexRgb().toColorInt()
+        val surfaceInt = c.surface.toHexRgb().toColorInt()
+        val primaryInt = c.primary.toHexRgb().toColorInt()
+        val secondaryInt = (if (isSunsetLight) c.wrappedAccent else c.secondary).toHexRgb().toColorInt()
+        val textInt = c.textPrimary.toHexRgb().toColorInt()
+        val mutedInt = c.textSecondary.toHexRgb().toColorInt()
+        val accentInt = c.accentText.toHexRgb().toColorInt()
+
+        val displayTf = FontRegistry.getCanvasTypeface(context, def.typography.displayCanvasFontRes, Typeface.DEFAULT_BOLD)
+        val bodyTf = FontRegistry.getCanvasTypeface(context, def.typography.bodyCanvasFontRes, Typeface.DEFAULT)
+        val statsTf = FontRegistry.getCanvasTypeface(context, def.typography.statsCanvasFontRes, Typeface.DEFAULT_BOLD)
+
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f, 0f, width.toFloat(), height.toFloat(),
+                intArrayOf(bgInt, surfaceInt),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+        }
+        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+
+        // Decorative motif
+        val motifPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = (if (isSunsetLight) c.heroBackground else c.primary).toHexRgb(alpha = 0x55).toColorInt()
+        }
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = secondaryInt
+            alpha = 44
+            style = Paint.Style.STROKE
+            strokeWidth = 6f
+        }
+        when (def.heroStyle) {
+            HeroStyle.SUNSET_LAYERED -> {
+                canvas.drawCircle(width * 0.84f, height * 0.16f, 240f, motifPaint)
+                canvas.drawCircle(width * 0.84f, height * 0.16f, 150f, ringPaint)
+            }
+            HeroStyle.SWISS_GRID, HeroStyle.EDITORIAL_ISSUE -> {
+                val rulePaint = Paint().apply { color = primaryInt }
+                canvas.drawRect(88f, 92f, 260f, 104f, rulePaint)
+            }
+            HeroStyle.BRUTAL_STICKER, HeroStyle.STREETWEAR_POSTER -> {
+                canvas.drawRect(width - 240f, 70f, width - 60f, 250f, motifPaint)
+            }
+            else -> {
+                canvas.drawCircle(width * 0.86f, height * 0.14f, 190f, motifPaint)
+                canvas.drawCircle(width * 0.16f, height * 0.86f, 140f, ringPaint)
+            }
+        }
+
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = primaryInt
+            style = Paint.Style.STROKE
+            strokeWidth = 6f
+        }
+        canvas.drawRoundRect(42f, 42f, width - 42f, height - 42f, 44f, 44f, borderPaint)
+
+        val wordmarkMainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = textInt
+            textSize = 54f
+            typeface = FontRegistry.getCanvasTypeface(context, com.reelwrapped.app.R.font.bricolage_grotesque_extrabold, Typeface.DEFAULT_BOLD)
+        }
+        val wordmarkZPaint = Paint(wordmarkMainPaint).apply { color = primaryInt }
+        val prefixWidth = wordmarkMainPaint.measureText("Wrappi")
+        canvas.drawText("Wrappi", 88f, 134f, wordmarkMainPaint)
+        canvas.drawText("Z", 88f + prefixWidth, 134f, wordmarkZPaint)
+
+        val subtitlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = mutedInt
+            textSize = 27f
+            typeface = bodyTf
+        }
+        val scopeLabel = if (includeAccountUsername && !recap.accountLabel.isNullOrBlank()) {
+            "${recap.accountLabel} · ${recap.trackedDateRange}"
+        } else {
+            "${def.id.displayName} · ${recap.trackedDateRange}"
+        }
+        canvas.drawText(scopeLabel, 88f, 184f, subtitlePaint)
+
+        val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = mutedInt
+            textSize = 23f
+            letterSpacing = 0.08f
+            typeface = bodyTf
+        }
+        val valuePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = textInt
+            textSize = 44f
+            typeface = statsTf
+        }
+
+        val nf = NumberFormat.getIntegerInstance()
+        val rows = buildList {
+            add("REELS DETECTED" to "${nf.format(recap.totalTransitions)} Reels · ${nf.format(recap.totalDurationMinutes)} min")
+            add("REEL PERSONALITY" to recap.reelPersonality)
+            add("CONSISTENCY & DAILY AVG" to "${nf.format(recap.averageDailyReels)}/day · ${recap.consistencyPercent}% active")
+            add("TOP CATEGORY" to (recap.topGenre ?: "Not enough metadata"))
+            if (includeCreatorHandle) {
+                add("TOP CREATOR" to (recap.topCreator?.let { "@$it" } ?: "Not enough metadata"))
+            }
+            add("AUDIO ERA" to (recap.audioEra.topAudioLabel ?: "No audio metadata yet"))
+            add("ALGORITHM EVOLUTION" to recap.algorithmEvolutionNote)
+        }
+
+        val contentWidth = width - 176
+        var y = if (aspectNineSixteen) 310f else 265f
+        val maxBottomY = height - 115f
+        val rowGap = if (aspectNineSixteen) 42f else 24f
+
+        for ((label, value) in rows) {
+            if (y > maxBottomY - 80f) break
+            canvas.drawText(label, 88f, y, labelPaint)
+            y += 14f
+
+            valuePaint.typeface = FontRegistry.getCanvasTypefaceForText(
+                context = context,
+                text = value,
+                primaryFontResId = def.typography.statsCanvasFontRes,
+                boldFallback = true
+            )
+            valuePaint.textSize = when {
+                value.length > 34 -> 34f
+                value.length > 22 -> 40f
+                else -> 46f
+            }
+            val layout = StaticLayout.Builder
+                .obtain(value, 0, value.length, valuePaint, contentWidth)
+                .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                .setMaxLines(2)
+                .setEllipsize(android.text.TextUtils.TruncateAt.END)
+                .build()
+            canvas.withTranslation(88f, y) {
+                layout.draw(this)
+            }
+            y += layout.height + rowGap
+        }
+
+        val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accentInt
+            textSize = 24f
+            typeface = bodyTf
+        }
+        canvas.drawText(
+            "Generated on-device · Metadata-only · No screen recording",
+            88f,
+            height - 68f,
+            footerPaint
+        )
+
+        val outDir = File(context.cacheDir, "recaps").apply { mkdirs() }
+        val fileName = if (aspectNineSixteen) "wrappiz_story_9x16.png" else "wrappiz_recap.png"
+        val outFile = File(outDir, fileName)
+        FileOutputStream(outFile).use { fos ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 95, fos)
+        }
+        bitmap.recycle()
+        return outFile
     }
 }

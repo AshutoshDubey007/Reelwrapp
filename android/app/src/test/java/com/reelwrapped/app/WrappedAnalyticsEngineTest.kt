@@ -54,11 +54,90 @@ class WrappedAnalyticsEngineTest {
         assertThat(recap.repeatedAppearances).isEqualTo(2)
         assertThat(recap.topCreator).isEqualTo("c1")
         assertThat(recap.audioEra.topAudioLabel).isEqualTo("Track 1")
-        assertThat(recap.algorithmEvolutionNote).contains("TECHNOLOGY")
-        assertThat(recap.algorithmEvolutionNote).contains("CRICKET")
+        assertThat(recap.algorithmEvolutionNote).contains("Technology")
+        assertThat(recap.algorithmEvolutionNote).contains("Cricket")
         assertThat(recap.scrollDna.totalSessions).isEqualTo(1)
         assertThat(recap.accountLabel).isEqualTo("@personal")
         assertThat(recap.hallOfFameSummary).contains("@c1")
         assertThat(recap.longestSessionMinutes).isEqualTo(6)
+        assertThat(recap.averageDailyReels).isEqualTo(6)
+        assertThat(recap.activeDaysCount).isEqualTo(1)
+        assertThat(recap.consistencyPercent).isEqualTo(100)
+        assertThat(recap.uniqueCategoriesCount).isEqualTo(2)
+
+        // Monthly/Annual period boundaries in UTC
+        val novReel = RecognizedReelEntity(
+            id = 5, contentFingerprint = "e", creatorUsername = "c_nov",
+            primaryGenre = "FITNESS", appearanceCount = 3, totalVisibleDurationMs = 30_000L,
+            firstSeenMs = java.time.Instant.parse("2026-11-28T10:00:00Z").toEpochMilli(),
+            lastSeenMs = java.time.Instant.parse("2026-11-28T10:00:30Z").toEpochMilli()
+        )
+        val decReel = RecognizedReelEntity(
+            id = 6, contentFingerprint = "f", creatorUsername = "c_dec",
+            primaryGenre = "MUSIC", appearanceCount = 2, totalVisibleDurationMs = 20_000L,
+            firstSeenMs = java.time.Instant.parse("2026-12-05T10:00:00Z").toEpochMilli(),
+            lastSeenMs = java.time.Instant.parse("2026-12-05T10:00:20Z").toEpochMilli()
+        )
+        val decDay = DailyStatEntity(
+            scopeKey = DailyStatEntity.scopeKey("prof-a", "2026-12-05"),
+            profileId = "prof-a",
+            dateIso = "2026-12-05",
+            totalTransitions = 2,
+            totalDurationMs = 20_000L
+        )
+        val (monthlyReels, _, monthlyDays) = WrappedAnalyticsEngine.filterByPeriod(
+            listOf(novReel, decReel),
+            emptyList(),
+            listOf(decDay),
+            com.reelwrapped.app.analytics.WrappedPeriod.MONTHLY,
+            ZoneOffset.UTC,
+            java.time.LocalDate.of(2026, 12, 10)
+        )
+        assertThat(monthlyReels.map { it.id }).containsExactly(6L)
+        assertThat(monthlyDays.map { it.dateIso }).containsExactly("2026-12-05")
+    }
+
+    @Test
+    fun `documented category denominators and sparse metadata honesty avoid forced eras`() {
+        val sparseDay = DailyStatEntity(
+            scopeKey = DailyStatEntity.scopeKey(null, "2026-12-09"),
+            profileId = null,
+            dateIso = "2026-12-09",
+            totalTransitions = 10,
+            totalDurationMs = 100_000L
+        )
+        val oneComedy = RecognizedReelEntity(
+            id = 10, contentFingerprint = "fp-1", creatorUsername = "c1",
+            primaryGenre = "COMEDY", appearanceCount = 1, totalVisibleDurationMs = 10_000L,
+            firstSeenMs = 1000L, lastSeenMs = 2000L
+        )
+        val nineUnknown = (11..19).map { idx ->
+            RecognizedReelEntity(
+                id = idx.toLong(), contentFingerprint = "fp-$idx",
+                primaryGenre = "UNKNOWN", appearanceCount = 1, totalVisibleDurationMs = 10_000L,
+                firstSeenMs = 1000L, lastSeenMs = 2000L
+            )
+        }
+        val sparseRecap = WrappedAnalyticsEngine.buildRecap(listOf(oneComedy) + nineUnknown, emptyList(), listOf(sparseDay))
+        assertThat(sparseRecap.eraTitle).isNull()
+        assertThat(sparseRecap.sparseMetadataNotice).isNotNull()
+        assertThat(sparseRecap.classifiedAppearancesCount).isEqualTo(1)
+        assertThat(sparseRecap.unclassifiedAppearancesCount).isEqualTo(9)
+        val comedyShare = sparseRecap.topCategoriesBreakdown.first()
+        assertThat(comedyShare.percentOfClassified).isEqualTo(100)
+        assertThat(comedyShare.percentOfAllDetected).isEqualTo(10)
+
+        // Reliable comedy data -> Era unlocked
+        val fourComedy = (20..23).map { idx ->
+            RecognizedReelEntity(
+                id = idx.toLong(), contentFingerprint = "fp-$idx", creatorUsername = "c$idx",
+                primaryGenre = "COMEDY", appearanceCount = 2, totalVisibleDurationMs = 20_000L,
+                firstSeenMs = 1000L, lastSeenMs = 2000L
+            )
+        }
+        val eraRecap = WrappedAnalyticsEngine.buildRecap(fourComedy, emptyList(), listOf(sparseDay.copy(totalTransitions = 8)))
+        assertThat(eraRecap.eraTitle).isEqualTo("Your Comedy Era")
+        assertThat(eraRecap.classifiedAppearancesCount).isEqualTo(8)
+        assertThat(eraRecap.unclassifiedAppearancesCount).isEqualTo(0)
     }
 }

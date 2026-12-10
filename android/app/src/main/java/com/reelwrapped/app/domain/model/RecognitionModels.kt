@@ -13,6 +13,13 @@ enum class CounterMode {
     HIDDEN
 }
 
+enum class ClassificationSource {
+    KEYWORD_AND_SEMANTIC,
+    HYBRID_WITH_CREATOR_HISTORY,
+    USER_CORRECTED,
+    INSUFFICIENT_METADATA
+}
+
 data class MetadataFingerprint(
     val fingerprintHex: String,
     val normalizedCreator: String?,
@@ -30,7 +37,20 @@ data class MetadataMatchResult(
 
 data class GenrePrediction(
     val category: GenreCategory,
-    val confidence: Float
+    val confidence: Float,
+    val evidenceSummary: String = ""
+)
+
+data class ClassificationResult(
+    val predictions: List<GenrePrediction>,
+    val primaryCategory: GenreCategory,
+    val secondaryCategories: List<GenreCategory>,
+    val confidence: Float,
+    val evidenceType: String,
+    val metadataCoverage: Float,
+    val classifierVersion: String,
+    val source: ClassificationSource,
+    val matchedSignals: List<String> = emptyList()
 )
 
 data class ReelMetadataSnapshot(
@@ -43,5 +63,7 @@ data class ReelMetadataSnapshot(
     val accessibleDescriptions: List<String> = emptyList(),
     val officialReelId: String? = null,
     val officialReelUrl: String? = null,
-    val detectedLanguage: String = "UNKNOWN"
+    val detectedLanguage: String = "UNKNOWN",
+    val rawHashtags: List<String> = emptyList(),
+    val metadataCoverage: Float = 0f
 )

@@ -31,6 +31,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import javax.inject.Inject
@@ -64,9 +66,43 @@ class MainViewModel @Inject constructor(
     private val _importStatusMessage = MutableStateFlow<String?>(null)
     val importStatusMessage: StateFlow<String?> = _importStatusMessage.asStateFlow()
 
-    private val allReelsFlow = reelDao.observeRecentReels()
-    private val allSessionsFlow = sessionDao.observeRecentSessions()
+    private val allReelsFlow = reelDao.observeAllReels()
+    private val allSessionsFlow = sessionDao.observeAllSessions()
     private val allDailyStatsFlow = dailyStatDao.observeRecentDays()
+    private val activeProfileIdFlow = liveStatus.map { it.attribution.activeProfileId }.distinctUntilChanged()
+
+    val activeProfileDailyStats: StateFlow<List<DailyStatEntity>> = allDailyStatsFlow.map { list ->
+        list.groupBy { it.dateIso }
+            .map { (dateIso, rows) ->
+                DailyStatEntity(
+                    scopeKey = "COMBINED|$dateIso",
+                    profileId = null,
+                    dateIso = dateIso,
+                    totalTransitions = rows.sumOf { it.totalTransitions },
+                    recognizedVideos = rows.sumOf { it.recognizedVideos },
+                    repeatedAppearances = rows.sumOf { it.repeatedAppearances },
+                    totalDurationMs = rows.sumOf { it.totalDurationMs },
+                    trackingGapsCount = rows.sumOf { it.trackingGapsCount },
+                    dataQualityFlag = if (rows.any { it.dataQualityFlag == "LEGACY_HISTORICAL" }) "LEGACY_HISTORICAL" else rows.first().dataQualityFlag
+                )
+            }
+            .sortedByDescending { it.dateIso }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeProfileSessions: StateFlow<List<TrackingSessionEntity>> = allSessionsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeProfileRecap: StateFlow<WrappedRecapSummary> = combine(
+        allReelsFlow,
+        activeProfileSessions,
+        activeProfileDailyStats
+    ) { reels, sess, days ->
+        WrappedAnalyticsEngine.buildRecap(reels, sess, days, accountLabel = "Combined WrappiZ Activity")
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        WrappedAnalyticsEngine.buildRecap(emptyList(), emptyList(), emptyList())
+    )
 
     val recentReels: StateFlow<List<RecognizedReelEntity>> = combine(allReelsFlow, _analyticsScope) { list, scope ->
         filterReelsByScope(list, scope)
@@ -166,11 +202,7 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    fun currentScopeLabel(profiles: List<InstagramProfileEntity>): String = when (val s = _analyticsScope.value) {
-        is AnalyticsScope.AllAccounts -> "All Accounts"
-        is AnalyticsScope.UnassignedOnly -> "Unassigned"
-        is AnalyticsScope.Profile -> profiles.firstOrNull { it.id == s.profileId }?.let { "@${it.username}" } ?: "Profile"
-    }
+    fun currentScopeLabel(@Suppress("UNUSED_PARAMETER") profiles: List<InstagramProfileEntity>): String = "Combined Activity"
 
     fun setAnalyticsScope(scope: AnalyticsScope) { _analyticsScope.value = scope }
     fun setWrappedPeriod(period: WrappedPeriod) { _wrappedPeriod.value = period }
@@ -184,6 +216,15 @@ class MainViewModel @Inject constructor(
     fun setCounterSize(size: CounterSize) = coordinator.setCounterSize(size)
     fun setPillOpacity(percent: Int) = coordinator.setPillOpacity(percent)
     fun setOverlayTheme(theme: OverlayTheme) = coordinator.setOverlayTheme(theme)
+    fun setAppTheme(themeId: String) = coordinator.setAppTheme(themeId)
+    fun setThemeVariant(variant: String) = coordinator.setThemeVariant(variant)
+    fun setDecorativeAnimationsEnabled(enabled: Boolean) = coordinator.setDecorativeAnimationsEnabled(enabled)
+    fun setScrollIslandInheritTheme(inherit: Boolean) = coordinator.setScrollIslandInheritTheme(inherit)
+    fun setScrollIslandCustomTheme(themeId: String) = coordinator.setScrollIslandCustomTheme(themeId)
+    fun setWrappedExportInheritTheme(inherit: Boolean) = coordinator.setWrappedExportInheritTheme(inherit)
+    fun setWrappedExportTheme(themeId: String) = coordinator.setWrappedExportTheme(themeId)
+    fun setThemeOnboardingCompleted(completed: Boolean) = coordinator.setThemeOnboardingCompleted(completed)
+    fun restoreAppearanceDefaults() = coordinator.restoreAppearanceDefaults()
     fun setMilestonesEnabled(enabled: Boolean) = coordinator.setMilestonesEnabled(enabled)
     fun setOverlayHapticsEnabled(enabled: Boolean) = coordinator.setOverlayHapticsEnabled(enabled)
     fun toggleTestOverlay() = coordinator.toggleTestOverlay()
@@ -220,6 +261,8 @@ class MainViewModel @Inject constructor(
     fun setLocalOnlyMode(localOnly: Boolean) = coordinator.setLocalOnlyMode(localOnly)
     fun setExcludeUsernamesOnShare(exclude: Boolean) = coordinator.setExcludeUsernamesOnShare(exclude)
     fun deleteImportedData() = coordinator.deleteImportedData()
+    fun correctReelCategory(reelId: Long, category: com.reelwrapped.app.domain.model.GenreCategory) =
+        coordinator.correctReelCategory(reelId, category)
 
     fun inspectImportUri(context: Context, uri: Uri) {
         viewModelScope.launch(Dispatchers.IO) {

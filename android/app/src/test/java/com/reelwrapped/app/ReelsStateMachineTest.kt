@@ -252,5 +252,113 @@ class ReelsStateMachineTest {
             )
         )
         assertThat(scrollUnknownFrame.isNewReelTransition).isTrue()
+
+        // 13. Cancelled swipe on recycled ViewPager (from=3 to=3 with identical metadata) MUST NOT double-count
+        val establishMeta = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_WINDOW_CONTENT_CHANGED,
+                timestampMs = 97_000L,
+                rootNode = reelsNode("creator_same", "Same caption")
+            )
+        )
+        assertThat(establishMeta.isNewReelTransition).isFalse()
+
+        val cancelledSwipe = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                timestampMs = 98_000L,
+                sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                fromIndex = 3,
+                toIndex = 3,
+                rootNode = reelsNode("creator_same", "Same caption")
+            )
+        )
+        assertThat(cancelledSwipe.isNewReelTransition).isFalse()
+
+        // Same metadata 1s later confirms it snapped back -> still 0
+        val snapBack = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_WINDOW_CONTENT_CHANGED,
+                timestampMs = 99_000L,
+                rootNode = reelsNode("creator_same", "Same caption")
+            )
+        )
+        assertThat(snapBack.isNewReelTransition).isFalse()
+
+        // Real recycled swipe (from=3 to=3) followed by delayed metadata swap -> confirms +1
+        val realRecycledStart = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                timestampMs = 102_000L,
+                sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                fromIndex = 3,
+                toIndex = 3,
+                rootNode = reelsNode("creator_same", "Same caption")
+            )
+        )
+        assertThat(realRecycledStart.isNewReelTransition).isFalse()
+        val delayedSwap = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_WINDOW_CONTENT_CHANGED,
+                timestampMs = 102_400L,
+                rootNode = reelsNode("creator_next", "Next reel caption")
+            )
+        )
+        assertThat(delayedSwap.isNewReelTransition).isTrue()
+
+        // 14. Horizontal swipe (e.g. carousel or profile swipe) MUST NOT count
+        val horizSwipe = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                timestampMs = 105_000L,
+                sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                scrollDeltaX = 480,
+                scrollDeltaY = 12,
+                rootNode = reelsNode("creator_next", "Next reel caption")
+            )
+        )
+        assertThat(horizSwipe.isNewReelTransition).isFalse()
+
+        // 15. Opening creator profile from Reels tab (clips_tab still selected!) MUST classify as INSTAGRAM_PROFILE
+        val creatorProfileFromReelsTab = AccessibilityNodeSnapshot(
+            children = listOf(
+                AccessibilityNodeSnapshot(viewIdResourceName = "com.instagram.android:id/clips_tab", isSelected = true),
+                AccessibilityNodeSnapshot(text = "creator_next"),
+                AccessibilityNodeSnapshot(text = "Follow"),
+                AccessibilityNodeSnapshot(text = "Followers"),
+                AccessibilityNodeSnapshot(text = "Following"),
+                AccessibilityNodeSnapshot(text = "Posts")
+            )
+        )
+        val profileOpen = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED,
+                timestampMs = 108_000L,
+                rootNode = creatorProfileFromReelsTab
+            )
+        )
+        assertThat(profileOpen.screen).isEqualTo(InstagramScreen.INSTAGRAM_PROFILE)
+        assertThat(profileOpen.state).isEqualTo(TrackingState.INSTAGRAM_NON_REELS)
+        assertThat(profileOpen.isNewReelTransition).isFalse()
+
+        // 16. Returning to Home Feed video scrubber MUST NOT misclassify as Reels
+        val homeScrubber = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                timestampMs = 112_000L,
+                sourceViewId = "com.instagram.android:id/scrubber",
+                rootNode = homeFeedNode(99)
+            )
+        )
+        assertThat(homeScrubber.screen).isEqualTo(InstagramScreen.INSTAGRAM_HOME_FEED)
+        assertThat(homeScrubber.isNewReelTransition).isFalse()
     }
 }

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -8,14 +10,27 @@ plugins {
 
 android {
     namespace = "com.reelwrapped.app"
-    compileSdk = 35
+    compileSdk = 36
+
+    val keystorePropertiesFile = rootProject.file("keystore.properties")
+    val keystoreProps = Properties().apply {
+        if (keystorePropertiesFile.exists()) {
+            keystorePropertiesFile.inputStream().use { stream -> load(stream) }
+        }
+    }
+    fun resolveSigningValue(envName: String, propName: String): String? {
+        val envVal = System.getenv(envName)
+        if (!envVal.isNullOrBlank()) return envVal
+        val propVal = keystoreProps.getProperty(propName)
+        return if (!propVal.isNullOrBlank()) propVal else null
+    }
 
     defaultConfig {
         applicationId = "com.reelwrapped.app"
         minSdk = 29
-        targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-poc"
+        targetSdk = 36
+        versionCode = 2
+        versionName = "1.0.0-wrappiz"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -31,21 +46,23 @@ android {
 
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("KEYSTORE_PATH")
+            val ksPath = resolveSigningValue("KEYSTORE_PATH", "storeFile")
             if (!ksPath.isNullOrBlank()) {
                 storeFile = file(ksPath)
-                storePassword = System.getenv("KEYSTORE_PASSWORD")
-                keyAlias = System.getenv("KEY_ALIAS")
-                keyPassword = System.getenv("KEY_PASSWORD")
+                storePassword = resolveSigningValue("KEYSTORE_PASSWORD", "storePassword")
+                keyAlias = resolveSigningValue("KEY_ALIAS", "keyAlias")
+                keyPassword = resolveSigningValue("KEY_PASSWORD", "keyPassword")
             }
         }
     }
 
     buildTypes {
         release {
+            isDebuggable = false
+            isJniDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
-            val ksPath = System.getenv("KEYSTORE_PATH")
+            val ksPath = resolveSigningValue("KEYSTORE_PATH", "storeFile")
             if (!ksPath.isNullOrBlank()) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -106,4 +123,9 @@ dependencies {
     testImplementation(libs.robolectric)
     testImplementation(libs.truth)
     testImplementation(libs.kotlinx.coroutines.test)
+
+    androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.test.runner)
+    androidTestImplementation(libs.truth)
+    androidTestImplementation(libs.kotlinx.coroutines.test)
 }

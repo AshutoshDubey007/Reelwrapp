@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -26,14 +27,16 @@ import android.view.animation.OvershootInterpolator
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.core.graphics.toColorInt
 import com.reelwrapped.app.MainActivity
+import com.reelwrapped.app.R
 import com.reelwrapped.app.data.local.CounterSize
-import com.reelwrapped.app.data.local.InstagramProfileEntity
-import com.reelwrapped.app.data.local.OverlayTheme
-import com.reelwrapped.app.tracking.AccountAttributionStatus
 import com.reelwrapped.app.tracking.InstagramScreen
 import com.reelwrapped.app.tracking.LiveTrackingStatus
 import com.reelwrapped.app.tracking.TrackingState
+import com.reelwrapped.app.ui.theme.ThemeOverlayStyle
+import com.reelwrapped.app.ui.theme.ThemeRegistry
+import com.reelwrapped.app.ui.theme.ThemeVariant
 import kotlin.math.abs
 
 /**
@@ -42,14 +45,14 @@ import kotlin.math.abs
  * Uses zero continuous loops for minimal CPU and battery impact.
  */
 private class ScrollIslandSymbolView(context: Context) : View(context) {
-    private var accentColor = Color.parseColor("#A78BFA")
+    private var accentColor = "#A78BFA".toColorInt()
     private var ringSweep = 0f
     private var pulseFraction = 0f
 
     private val ringBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 4.5f
-        color = Color.parseColor("#33FFFFFF")
+        color = "#33FFFFFF".toColorInt()
     }
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -135,7 +138,6 @@ class ScrollIslandController(
     private val context: Context,
     private val onTogglePause: () -> Unit,
     private val onToggleBubble: () -> Unit,
-    private val onSwitchProfile: (String?) -> Unit,
     private val onPositionSaved: (Int, Int) -> Unit,
     private val onStatusChanged: (String, Boolean) -> Unit,
     private val onError: (String) -> Unit
@@ -144,7 +146,9 @@ class ScrollIslandController(
 
     private val milestones = setOf(10, 25, 50, 100, 250, 500)
     private val celebratedMilestones = mutableSetOf<Int>()
+    private var celebratedDateIso: String = java.time.LocalDate.now().toString()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val hideMilestoneRunnable = Runnable { milestoneView?.visibility = View.GONE }
 
     private var windowManager: WindowManager? = null
     private var rootContainer: LinearLayout? = null
@@ -152,7 +156,6 @@ class ScrollIslandController(
 
     // Compact & Bubble widgets
     private var compactRow: LinearLayout? = null
-    private var avatarBadgeView: TextView? = null
     private var symbolView: ScrollIslandSymbolView? = null
     private var countView: TextView? = null
     private var plusOneView: TextView? = null
@@ -166,17 +169,14 @@ class ScrollIslandController(
     private var expandedHeaderView: TextView? = null
     private var expandedMetricsView: TextView? = null
     private var expandedStatusView: TextView? = null
-    private var expandedSwitchRow: LinearLayout? = null
     private var expandedPauseBtn: TextView? = null
     private var expandedBubbleBtn: TextView? = null
 
     private var viewState: IslandViewState = IslandViewState.COMPACT
     private var lastRenderedCount: Int = -1
-    private var lastRenderedProfileId: String? = null
-    private var hasInitializedProfile: Boolean = false
-    private var lastSwitchChipsSignature: String = ""
-    private var lastAppliedTheme: OverlayTheme? = null
+    private var lastAppliedOverlayStyle: ThemeOverlayStyle? = null
     private var lastAppliedSize: CounterSize? = null
+    private var lastAppliedViewState: IslandViewState? = null
     private var snapAnimator: ValueAnimator? = null
 
     fun render(status: LiveTrackingStatus, shouldShow: Boolean) {
@@ -192,8 +192,16 @@ class ScrollIslandController(
         }
 
         ensureAttached(status)
-        applyThemeAndSize(status.overlayTheme, status.counterSize, status.pillOpacityPercent)
+        applyThemeAndSize(resolveOverlayStyle(status), status.counterSize, status.pillOpacityPercent)
         bindValues(status)
+    }
+
+    private fun resolveOverlayStyle(status: LiveTrackingStatus): ThemeOverlayStyle {
+        val themeKey = if (status.scrollIslandInheritTheme) status.appThemeId else status.scrollIslandCustomThemeId
+        val def = ThemeRegistry.get(themeKey)
+        val systemDark = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val isDark = def.resolveIsDark(ThemeVariant.fromKey(status.themeVariant), systemDark)
+        return def.toOverlayStyle(isDark)
     }
 
     private fun ensureAttached(status: LiveTrackingStatus) {
@@ -215,17 +223,6 @@ class ScrollIslandController(
             val compact = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-            }
-
-            val avatarBadge = TextView(context).apply {
-                text = "?"
-                textSize = 10f
-                gravity = Gravity.CENTER
-                setTypeface(typeface, Typeface.BOLD)
-                setTextColor(Color.parseColor("#0D0D10"))
-                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
-                    marginEnd = dp(6)
-                }
             }
 
             val symbol = ScrollIslandSymbolView(context).apply {
@@ -250,9 +247,9 @@ class ScrollIslandController(
             }
 
             val testTag = TextView(context).apply {
-                text = "TEST"
+                text = context.getString(R.string.scroll_island_test_badge)
                 textSize = 9f
-                setPadding(dp(5), dp(2), dp(5), dp(2))
+                setPadding(dp(5), 2, dp(5), 2)
                 visibility = View.GONE
             }
 
@@ -268,7 +265,6 @@ class ScrollIslandController(
                 }
             }
 
-            compact.addView(avatarBadge)
             compact.addView(symbol)
             compact.addView(count)
             compact.addView(plusOne)
@@ -289,7 +285,7 @@ class ScrollIslandController(
                 gravity = Gravity.CENTER_VERTICAL
             }
             val expHeader = TextView(context).apply {
-                text = "Scroll Island"
+                text = context.getString(R.string.scroll_island_title)
                 textSize = 13f
                 setTypeface(typeface, Typeface.BOLD)
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -316,15 +312,6 @@ class ScrollIslandController(
                 setPadding(0, 0, 0, dp(8))
             }
 
-            val switchScroll = HorizontalScrollView(context).apply {
-                isHorizontalScrollBarEnabled = false
-                setPadding(0, 0, 0, dp(8))
-            }
-            val switchRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-            }
-            switchScroll.addView(switchRow)
-
             val actionsRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
             }
@@ -348,7 +335,6 @@ class ScrollIslandController(
             expanded.addView(expTop)
             expanded.addView(expMetrics)
             expanded.addView(expStatus)
-            expanded.addView(switchScroll)
             expanded.addView(actionsRow)
 
             root.addView(compact)
@@ -372,7 +358,6 @@ class ScrollIslandController(
             rootContainer = root
             layoutParams = params
             compactRow = compact
-            avatarBadgeView = avatarBadge
             symbolView = symbol
             countView = count
             plusOneView = plusOne
@@ -384,11 +369,10 @@ class ScrollIslandController(
             expandedHeaderView = expHeader
             expandedMetricsView = expMetrics
             expandedStatusView = expStatus
-            expandedSwitchRow = switchRow
             expandedPauseBtn = pauseBtn
             expandedBubbleBtn = bubbleBtn
 
-            lastAppliedTheme = null
+            lastAppliedOverlayStyle = null
             lastAppliedSize = null
             Log.i(TAG, "Scroll Island attached at x=$clampedX y=$clampedY")
             onStatusChanged("ATTACHED_SCROLL_ISLAND", true)
@@ -440,6 +424,7 @@ class ScrollIslandController(
                     if (moved) {
                         snapToNearestEdge(view, params, wm, dm.widthPixels)
                     } else {
+                        view.performClick()
                         when (viewState) {
                             IslandViewState.BUBBLE -> {
                                 viewState = IslandViewState.COMPACT
@@ -493,41 +478,52 @@ class ScrollIslandController(
         }
     }
 
-    private fun applyThemeAndSize(theme: OverlayTheme, size: CounterSize, opacityPercent: Int) {
+    private fun applyThemeAndSize(style: ThemeOverlayStyle, size: CounterSize, opacityPercent: Int) {
         val root = rootContainer ?: return
         root.alpha = opacityPercent.coerceIn(50, 100) / 100f
 
-        if (lastAppliedTheme == theme && lastAppliedSize == size) return
-        lastAppliedTheme = theme
+        if (lastAppliedOverlayStyle == style && lastAppliedSize == size && lastAppliedViewState == viewState) return
+        lastAppliedOverlayStyle = style
         lastAppliedSize = size
+        lastAppliedViewState = viewState
 
-        val bg = Color.parseColor(theme.bgHex)
-        val border = Color.parseColor(theme.borderHex)
-        val accent = Color.parseColor(theme.accentHex)
-        val text = Color.parseColor(theme.textHex)
+        val bg = style.bgHex.toColorInt()
+        val border = style.borderHex.toColorInt()
+        val accent = style.accentHex.toColorInt()
+        val text = style.textHex.toColorInt()
+        val mutedText = style.mutedTextHex.toColorInt()
 
         root.setPadding(size.padH, size.padV, size.padH, size.padV)
         root.background = GradientDrawable().apply {
             setColor(bg)
-            cornerRadius = if (viewState == IslandViewState.EXPANDED) 44f else 60f
-            setStroke(2, border)
+            cornerRadius = if (viewState == IslandViewState.EXPANDED) (style.cornerRadiusPx * 0.85f).coerceAtLeast(10f) else style.cornerRadiusPx
+            setStroke(style.borderWidthPx, border)
         }
 
         symbolView?.setAccentColor(accent)
-        val tf = if (theme.isMonospace) Typeface.MONOSPACE else Typeface.DEFAULT
+        val baseTf = com.reelwrapped.app.ui.theme.FontRegistry.getCanvasTypeface(
+            context = context,
+            fontResId = style.canvasFontRes,
+            fallback = if (style.isMonospace) Typeface.MONOSPACE else Typeface.DEFAULT
+        )
         countView?.apply {
             setTextColor(text)
             textSize = size.textSp + 1f
-            setTypeface(tf, Typeface.BOLD)
+            typeface = baseTf
+            fontFeatureSettings = "tnum"
         }
-        plusOneView?.setTextColor(accent)
+        plusOneView?.apply {
+            setTextColor(accent)
+            typeface = baseTf
+        }
         timerView?.apply {
-            setTextColor(Color.parseColor("#B3FFFFFF"))
+            setTextColor(mutedText)
             textSize = (size.textSp - 1.5f).coerceAtLeast(10f)
-            typeface = tf
+            typeface = baseTf
+            fontFeatureSettings = "tnum"
         }
         testTagView?.apply {
-            setTextColor(Color.parseColor("#0D0D10"))
+            setTextColor(bg)
             background = GradientDrawable().apply {
                 setColor(accent)
                 cornerRadius = 16f
@@ -536,7 +532,7 @@ class ScrollIslandController(
         milestoneView?.setTextColor(accent)
         expandedHeaderView?.setTextColor(accent)
         expandedMetricsView?.setTextColor(text)
-        expandedStatusView?.setTextColor(Color.parseColor("#B3FFFFFF"))
+        expandedStatusView?.setTextColor(mutedText)
     }
 
     private fun bindValues(status: LiveTrackingStatus) {
@@ -546,149 +542,55 @@ class ScrollIslandController(
         val activeSecs = if (sessionSecs > 0L) sessionSecs else todaySecs
         val timeLabel = if (activeSecs >= 60L) "${activeSecs / 60L}m" else "${activeSecs}s"
 
-        val activeProfile = status.attribution.activeProfileId?.let { id ->
-            status.profiles.firstOrNull { it.id == id }
-        }
-        val currentProfileId = activeProfile?.id
-        val accountChanged = hasInitializedProfile && lastRenderedProfileId != currentProfileId
-        lastRenderedProfileId = currentProfileId
-        hasInitializedProfile = true
-
-        if (accountChanged) {
-            // Animate avatar switch cleanly without generating fake Reel count increments
-            avatarBadgeView?.let { badge ->
-                if (ValueAnimator.areAnimatorsEnabled()) {
-                    badge.scaleX = 0.72f
-                    badge.scaleY = 0.72f
-                    badge.animate().scaleX(1f).scaleY(1f).setDuration(240L).start()
-                }
-            }
-        } else if (lastRenderedCount in 0 until count) {
+        if (lastRenderedCount in 0 until count) {
             animateCountIncrement(status, count)
         }
         lastRenderedCount = count
 
-        val isUncertainOrUnassigned = activeProfile == null ||
-            status.attribution.status == AccountAttributionStatus.IDENTITY_UNKNOWN ||
-            status.attribution.status == AccountAttributionStatus.CONFIRMATION_REQUIRED ||
-            status.attribution.status == AccountAttributionStatus.UNASSIGNED
-        val initialChar = activeProfile?.username?.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
-        val avatarBgHex = when {
-            activeProfile != null -> activeProfile.avatarColourHex
-            status.attribution.status == AccountAttributionStatus.IDENTITY_UNKNOWN ||
-                status.attribution.status == AccountAttributionStatus.CONFIRMATION_REQUIRED -> "#FB923C"
-            else -> "#92929F"
-        }
-        avatarBadgeView?.apply {
-            text = initialChar
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(runCatching { Color.parseColor(avatarBgHex) }.getOrDefault(Color.parseColor("#A78BFA")))
-            }
-        }
-
-        countView?.text = if (viewState == IslandViewState.BUBBLE) "$count" else "$count Reels"
-        timerView?.text = "· $timeLabel"
+        val nf = java.text.NumberFormat.getIntegerInstance()
+        val formattedCount = nf.format(count)
+        countView?.text = if (viewState == IslandViewState.BUBBLE) formattedCount else "$formattedCount Reels"
+        timerView?.text = context.getString(R.string.scroll_island_timer_dot, timeLabel)
         testTagView?.visibility = if (status.testOverlayEnabled) View.VISIBLE else View.GONE
 
         val dotColor = when {
-            status.diagnostics.lastRuntimeError != "None" -> Color.parseColor("#EF4444")
-            status.isPaused -> Color.parseColor("#FB923C")
-            status.attribution.status == AccountAttributionStatus.IDENTITY_UNKNOWN ||
-                status.attribution.status == AccountAttributionStatus.CONFIRMATION_REQUIRED -> Color.parseColor("#FB923C")
-            status.detectedScreen == InstagramScreen.INSTAGRAM_REELS && status.trackingState == TrackingState.REEL_ACTIVE -> Color.parseColor("#4ADE80")
-            else -> Color.parseColor("#92929F")
+            status.diagnostics.lastRuntimeError != "None" -> "#C84444".toColorInt()
+            status.isPaused -> "#D18D36".toColorInt()
+            status.detectedScreen == InstagramScreen.INSTAGRAM_REELS && status.trackingState == TrackingState.REEL_ACTIVE -> "#34805D".toColorInt()
+            else -> mutedTextFallback(status)
         }
         statusDot?.background = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
             setColor(dotColor)
         }
 
-        val profileTitle = if (activeProfile != null) {
-            "@${activeProfile.username} · ${status.attribution.shortBadge()}"
-        } else {
-            "Unassigned · ${status.attribution.shortBadge()}"
-        }
-        expandedHeaderView?.text = profileTitle
-        expandedMetricsView?.text = "$count Reels today · $timeLabel session"
+        expandedHeaderView?.text = context.getString(R.string.scroll_island_title)
+        expandedMetricsView?.text = context.resources.getQuantityString(
+            R.plurals.scroll_island_expanded_metrics,
+            count,
+            count,
+            timeLabel
+        )
         val statusText = when {
             status.testOverlayEnabled -> "Test Mode (Overlay Verification)"
             status.isPaused -> "Tracking paused"
-            isUncertainOrUnassigned -> "Account unknown · Counting separately as unassigned"
             status.detectedScreen == InstagramScreen.INSTAGRAM_REELS -> "Tracking active · ${status.lastDetectedSummary}"
             else -> "Waiting for Reels"
         }
         expandedStatusView?.text = statusText
         expandedPauseBtn?.text = if (status.isPaused) "Resume" else "Pause"
 
-        bindQuickSwitcher(status.profiles, currentProfileId)
         updatePanelVisibility(animate = false)
-    }
-
-    private fun bindQuickSwitcher(profiles: List<InstagramProfileEntity>, activeId: String?) {
-        val row = expandedSwitchRow ?: return
-        val sig = "$activeId|${profiles.joinToString(",") { "${it.id}:${it.username}" }}"
-        if (sig == lastSwitchChipsSignature) return
-        lastSwitchChipsSignature = sig
-
-        row.removeAllViews()
-        row.addView(
-            createSwitchChip(
-                label = "Unassigned",
-                selected = activeId == null,
-                onClick = { onSwitchProfile(null) }
-            )
-        )
-        profiles.forEach { profile ->
-            row.addView(
-                createSwitchChip(
-                    label = "@${profile.username}",
-                    selected = profile.id == activeId,
-                    onClick = { onSwitchProfile(profile.id) }
-                )
-            )
-        }
-        row.addView(
-            createSwitchChip(
-                label = "+ Add",
-                selected = false,
-                onClick = {
-                    val intent = Intent(context, MainActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        putExtra(MainActivity.EXTRA_OPEN_LINK_PROFILE, true)
-                    }
-                    context.startActivity(intent)
-                    viewState = IslandViewState.COMPACT
-                    updatePanelVisibility()
-                }
-            )
-        )
-    }
-
-    private fun createSwitchChip(label: String, selected: Boolean, onClick: () -> Unit): TextView {
-        return TextView(context).apply {
-            text = label
-            textSize = 10f
-            setTypeface(typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
-            setTextColor(Color.parseColor(if (selected) "#0D0D10" else "#F5F5F7"))
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(6)
-            }
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor(if (selected) "#A78BFA" else "#1D1D26"))
-                cornerRadius = 20f
-            }
-            setOnClickListener { onClick() }
-        }
     }
 
     private fun animateCountIncrement(status: LiveTrackingStatus, newCount: Int) {
         if (status.overlayHapticsEnabled) {
             rootContainer?.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+        val todayIso = java.time.LocalDate.now().toString()
+        if (todayIso != celebratedDateIso) {
+            celebratedDateIso = todayIso
+            celebratedMilestones.clear()
         }
         val isMilestone = status.milestonesEnabled &&
             newCount in milestones &&
@@ -725,13 +627,11 @@ class ScrollIslandController(
 
         if (isMilestone) {
             milestoneView?.apply {
-                text = "★ $newCount"
+                text = context.getString(R.string.scroll_island_milestone, newCount)
                 visibility = View.VISIBLE
                 alpha = 1f
-                mainHandler.removeCallbacksAndMessages("milestone")
-                mainHandler.postDelayed({
-                    visibility = View.GONE
-                }, 1500L)
+                mainHandler.removeCallbacks(hideMilestoneRunnable)
+                mainHandler.postDelayed(hideMilestoneRunnable, 1500L)
             }
         }
     }
@@ -761,6 +661,10 @@ class ScrollIslandController(
 
     fun detach(requestedVisible: Boolean = false) {
         snapAnimator?.cancel()
+        snapAnimator = null
+        countView?.animate()?.cancel()
+        plusOneView?.animate()?.cancel()
+        rootContainer?.animate()?.cancel()
         mainHandler.removeCallbacksAndMessages(null)
         rootContainer?.let {
             try {
@@ -771,11 +675,9 @@ class ScrollIslandController(
         rootContainer = null
         layoutParams = null
         lastRenderedCount = -1
-        lastRenderedProfileId = null
-        hasInitializedProfile = false
-        lastSwitchChipsSignature = ""
-        lastAppliedTheme = null
+        lastAppliedOverlayStyle = null
         lastAppliedSize = null
+        lastAppliedViewState = null
         onStatusChanged("DETACHED", requestedVisible)
     }
 
@@ -783,7 +685,7 @@ class ScrollIslandController(
         return TextView(context).apply {
             text = label
             textSize = 11f
-            setTextColor(Color.parseColor("#F5F5F7"))
+            setTextColor("#F5F5F7".toColorInt())
             setPadding(dp(10), dp(6), dp(10), dp(6))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -792,7 +694,7 @@ class ScrollIslandController(
                 marginEnd = dp(6)
             }
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#24242E"))
+                setColor("#24242E".toColorInt())
                 cornerRadius = 24f
             }
             setOnClickListener { onClick() }
@@ -800,6 +702,11 @@ class ScrollIslandController(
     }
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+
+    private fun mutedTextFallback(status: LiveTrackingStatus): Int {
+        val activeThemeId = if (status.scrollIslandInheritTheme) status.appThemeId else status.scrollIslandCustomThemeId
+        return if (activeThemeId == "SUNSET_SOCIAL") "#96776B".toColorInt() else "#92929F".toColorInt()
+    }
 
     companion object {
         private const val TAG = "ReelWrappedAcc"

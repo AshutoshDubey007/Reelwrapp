@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
+import androidx.room.withTransaction
 import com.reelwrapped.app.data.local.AccessibilityLogDao
 import com.reelwrapped.app.data.local.AccessibilityLogEntity
 import com.reelwrapped.app.data.local.ConsentRecordDao
@@ -21,10 +22,13 @@ import com.reelwrapped.app.data.local.RecognizedReelDao
 import com.reelwrapped.app.data.local.RecognizedReelEntity
 import com.reelwrapped.app.data.local.ReelAppearanceDao
 import com.reelwrapped.app.data.local.ReelAppearanceEntity
+import com.reelwrapped.app.data.local.ReelWrappedDatabase
 import com.reelwrapped.app.data.local.TrackingPreferences
 import com.reelwrapped.app.data.local.TrackingSessionDao
 import com.reelwrapped.app.data.local.TrackingSessionEntity
+import com.reelwrapped.app.domain.model.ClassificationSource
 import com.reelwrapped.app.domain.model.CounterMode
+import com.reelwrapped.app.domain.model.GenreCategory
 import com.reelwrapped.app.domain.model.MatchClassification
 import com.reelwrapped.app.domain.model.ReelMetadataSnapshot
 import com.reelwrapped.app.ml.GenreClassifier
@@ -34,6 +38,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +46,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -53,6 +59,7 @@ import javax.inject.Singleton
 enum class TrackingServiceStatus {
     STOPPED,
     WAITING_FOR_ACCESSIBILITY,
+    STANDBY,
     RUNNING,
     PAUSED
 }
@@ -77,6 +84,8 @@ data class DebugDiagnosticsState(
     val databaseRecordCount: Int = 0,
     val activeServiceInstanceCount: Int = 0,
     val lastDetectionToCounterLatencyMs: Long = 0L,
+    val lastClassificationLatencyMs: Long = 0L,
+    val classificationQueueDroppedCount: Int = 0,
     val lastRejectionReason: String = "None",
     val lastMetadataSummary: String = "None",
     val lastDetectionConfidence: Float = 0f,
@@ -107,7 +116,7 @@ data class LiveTrackingStatus(
     val counterMode: CounterMode = CounterMode.FLOATING_PILL,
     val counterSize: CounterSize = CounterSize.MEDIUM,
     val overlayTheme: OverlayTheme = OverlayTheme.MIDNIGHT_PURPLE,
-    val milestonesEnabled: Boolean = true,
+    val milestonesEnabled: Boolean = false,
     val overlayHapticsEnabled: Boolean = false,
     val pillX: Int = 36,
     val pillY: Int = 220,
@@ -128,13 +137,23 @@ data class LiveTrackingStatus(
     val supabaseUrl: String = "",
     val supabaseAnonKey: String = "",
     val googleAuthSignedIn: Boolean = false,
+    val googleOwnerConflict: Boolean = false,
     val metaOAuthBusy: Boolean = false,
+    val appThemeId: String = "SUNSET_SOCIAL",
+    val themeVariant: String = "SIGNATURE",
+    val decorativeAnimationsEnabled: Boolean = true,
+    val scrollIslandInheritTheme: Boolean = true,
+    val scrollIslandCustomThemeId: String = "SUNSET_SOCIAL",
+    val wrappedExportInheritTheme: Boolean = true,
+    val wrappedExportThemeId: String = "SUNSET_SOCIAL",
+    val hasCompletedThemeOnboarding: Boolean = false,
     val diagnostics: DebugDiagnosticsState = DebugDiagnosticsState()
 )
 
 @Singleton
 class TrackingCoordinator @Inject constructor(
     @ApplicationContext private val context: Context,
+    private val database: ReelWrappedDatabase,
     private val preferences: TrackingPreferences,
     private val profileDao: InstagramProfileDao,
     private val sessionDao: TrackingSessionDao,
@@ -149,6 +168,10 @@ class TrackingCoordinator @Inject constructor(
     private val stateMachine = ReelsStateMachine()
     private val attributionMachine = AccountAttributionStateMachine()
     private val signalChannel = Channel<AccessibilitySignal>(Channel.UNLIMITED)
+    private data class ClassificationTask(val reelId: Long, val snapshot: ReelMetadataSnapshot)
+    private var classificationChannel = Channel<ClassificationTask>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private var classificationWorkerJob: Job? = null
+    private val creatorHistoryCache = mutableMapOf<String, Map<GenreCategory, Int>>()
 
     private val _liveStatus = MutableStateFlow(LiveTrackingStatus())
     val liveStatus: StateFlow<LiveTrackingStatus> = _liveStatus.asStateFlow()
@@ -157,6 +180,8 @@ class TrackingCoordinator @Inject constructor(
     private var activeProfileId: String? = null
     private var authoritativeTodayCount: Int = 0
     private var authoritativeTodayDurationMs: Long = 0L
+    private var historicalOtherProfilesTodayCount: Int = 0
+    private var historicalOtherProfilesTodayDurationMs: Long = 0L
     private var activeSessionId: Long? = null
     private var activeSessionStartedAtMs: Long = 0L
     private var activeSessionReelCount: Int = 0
@@ -193,31 +218,21 @@ class TrackingCoordinator @Inject constructor(
             val initialPrefs = preferences.prefsFlow.first()
             val profiles = profileDao.getActiveProfiles()
             knownProfilesCache = profiles
-            val resolvedProfile = initialPrefs.activeProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
-                ?: profiles.firstOrNull { it.isPreferred }
 
-            val restoredStatus = runCatching {
-                AccountAttributionStatus.valueOf(initialPrefs.activeAttributionStatus)
-            }.getOrDefault(if (resolvedProfile != null) AccountAttributionStatus.MANUALLY_SELECTED else AccountAttributionStatus.UNASSIGNED)
-
+            // Simplified product direction: track combined activity under the WrappiZ user without Instagram profile linking.
+            activeProfileId = null
             val restoredAttr = AccountAttributionState(
-                activeProfileId = resolvedProfile?.id,
-                username = resolvedProfile?.username ?: initialPrefs.lastConfirmedUsername,
-                userConfirmedProfileAssociation = resolvedProfile?.let {
-                    it.identificationMethod == "USER_CONFIRMED_SELF_PROFILE" || it.lastConfirmedAtMs != null
-                } ?: false,
-                deviceObservedIdentity = resolvedProfile?.takeIf { it.lastConfirmedAtMs != null }?.username,
-                identificationMethod = if (resolvedProfile != null) resolvedProfile.identificationMethod else "UNASSIGNED",
-                lastObservedAtMs = resolvedProfile?.lastConfirmedAtMs,
-                lastConfirmationAtMs = initialPrefs.lastConfirmationAtMs.takeIf { it > 0L },
-                confidence = if (resolvedProfile != null) 0.90f else 0f,
-                activeTrackingStatus = if (resolvedProfile != null) "ACTIVE" else "UNASSIGNED",
+                activeProfileId = null,
+                username = null,
+                userConfirmedProfileAssociation = false,
+                deviceObservedIdentity = null,
+                identificationMethod = "COMBINED",
+                confidence = 1.0f,
+                activeTrackingStatus = if (initialPrefs.trackingEnabled) "ACTIVE" else "COMBINED",
                 trackingConsentGranted = initialPrefs.trackingEnabled,
-                accountSwitchAtMs = initialPrefs.accountSwitchAtMs.takeIf { it > 0L },
-                status = if (resolvedProfile == null && restoredStatus != AccountAttributionStatus.IDENTITY_UNKNOWN) AccountAttributionStatus.UNASSIGNED else restoredStatus
+                status = AccountAttributionStatus.UNASSIGNED
             )
             attributionMachine.restore(restoredAttr)
-            activeProfileId = restoredAttr.activeProfileId
 
             val accEnabled = isAccessibilityServiceEnabledInSettings() || _liveStatus.value.accessibilityConnected
             val autoEnableTracking = accEnabled && !initialPrefs.userStoppedTracking
@@ -227,12 +242,13 @@ class TrackingCoordinator @Inject constructor(
             val effectiveTracking = initialPrefs.trackingEnabled || autoEnableTracking
 
             val today = LocalDate.now().toString()
-            val stat = dailyStatDao.getByDateAndProfile(today, activeProfileId)
-            if (stat != null) {
-                authoritativeTodayCount = stat.totalTransitions
-                authoritativeTodayDurationMs = stat.totalDurationMs
-            }
-            recentReelsCache = reelDao.getRecentReelsForScope(activeProfileId).toMutableList()
+            val todayStats = dailyStatDao.getAllByDate(today)
+            historicalOtherProfilesTodayCount = todayStats.filter { it.profileId != null }.sumOf { it.totalTransitions }
+            historicalOtherProfilesTodayDurationMs = todayStats.filter { it.profileId != null }.sumOf { it.totalDurationMs }
+            val unassignedStat = todayStats.firstOrNull { it.profileId == null }
+            authoritativeTodayCount = historicalOtherProfilesTodayCount + (unassignedStat?.totalTransitions ?: 0)
+            authoritativeTodayDurationMs = historicalOtherProfilesTodayDurationMs + (unassignedStat?.totalDurationMs ?: 0L)
+            recentReelsCache = reelDao.getRecentReels().toMutableList()
 
             _liveStatus.value = _liveStatus.value.copy(
                 accessibilityEnabledInSettings = accEnabled,
@@ -255,9 +271,21 @@ class TrackingCoordinator @Inject constructor(
                 supabaseUrl = initialPrefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL },
                 supabaseAnonKey = initialPrefs.supabaseAnonKey.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_ANON_KEY },
                 googleAuthSignedIn = initialPrefs.supabaseAccessToken.isNotBlank(),
+                googleOwnerConflict = com.reelwrapped.app.auth.MetaUnifiedLoginManager.hasGoogleAccountOwnershipConflict(
+                    initialPrefs.googleOwnerUserId,
+                    com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(initialPrefs.supabaseAccessToken)
+                ),
+                appThemeId = initialPrefs.appThemeId,
+                themeVariant = initialPrefs.themeVariant,
+                decorativeAnimationsEnabled = initialPrefs.decorativeAnimationsEnabled,
+                scrollIslandInheritTheme = initialPrefs.scrollIslandInheritTheme,
+                scrollIslandCustomThemeId = initialPrefs.scrollIslandCustomThemeId,
+                wrappedExportInheritTheme = initialPrefs.wrappedExportInheritTheme,
+                wrappedExportThemeId = initialPrefs.wrappedExportThemeId,
+                hasCompletedThemeOnboarding = initialPrefs.hasCompletedThemeOnboarding,
                 todayReelsCount = authoritativeTodayCount,
                 todayDurationMs = authoritativeTodayDurationMs,
-                todayGapsCount = stat?.trackingGapsCount ?: 0
+                todayGapsCount = todayStats.sumOf { it.trackingGapsCount }
             )
             recomputeServiceStatus()
 
@@ -326,7 +354,19 @@ class TrackingCoordinator @Inject constructor(
                     excludeUsernamesOnShare = prefs.excludeUsernamesOnShare,
                     supabaseUrl = prefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL },
                     supabaseAnonKey = prefs.supabaseAnonKey.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_ANON_KEY },
-                    googleAuthSignedIn = prefs.supabaseAccessToken.isNotBlank()
+                    googleAuthSignedIn = prefs.supabaseAccessToken.isNotBlank(),
+                    googleOwnerConflict = com.reelwrapped.app.auth.MetaUnifiedLoginManager.hasGoogleAccountOwnershipConflict(
+                        prefs.googleOwnerUserId,
+                        com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(prefs.supabaseAccessToken)
+                    ),
+                    appThemeId = prefs.appThemeId,
+                    themeVariant = prefs.themeVariant,
+                    decorativeAnimationsEnabled = prefs.decorativeAnimationsEnabled,
+                    scrollIslandInheritTheme = prefs.scrollIslandInheritTheme,
+                    scrollIslandCustomThemeId = prefs.scrollIslandCustomThemeId,
+                    wrappedExportInheritTheme = prefs.wrappedExportInheritTheme,
+                    wrappedExportThemeId = prefs.wrappedExportThemeId,
+                    hasCompletedThemeOnboarding = prefs.hasCompletedThemeOnboarding
                 )
                 recomputeServiceStatus()
             }
@@ -342,6 +382,9 @@ class TrackingCoordinator @Inject constructor(
         }
 
         val accEnabled = isAccessibilityServiceEnabledInSettings()
+        if (!accEnabled) {
+            updateClassificationWorker(false)
+        }
         val pm = context.getSystemService(Context.POWER_SERVICE) as PowerManager
         val batteryIgnored = pm.isIgnoringBatteryOptimizations(context.packageName)
 
@@ -389,56 +432,100 @@ class TrackingCoordinator @Inject constructor(
 
     private fun recomputeServiceStatus() {
         val cur = _liveStatus.value
-        val status = when {
-            !cur.trackingEnabled -> TrackingServiceStatus.STOPPED
-            !cur.accessibilityConnected && !cur.accessibilityEnabledInSettings -> TrackingServiceStatus.WAITING_FOR_ACCESSIBILITY
-            cur.isPaused -> TrackingServiceStatus.PAUSED
-            else -> TrackingServiceStatus.RUNNING
+        _liveStatus.value = cur.copy(serviceStatus = computeServiceStatus(cur))
+    }
+
+    companion object {
+        @JvmStatic
+        fun computeServiceStatus(cur: LiveTrackingStatus): TrackingServiceStatus {
+            return when {
+                !cur.trackingEnabled -> TrackingServiceStatus.STOPPED
+                !cur.accessibilityConnected && !cur.accessibilityEnabledInSettings -> TrackingServiceStatus.WAITING_FOR_ACCESSIBILITY
+                cur.isPaused -> TrackingServiceStatus.PAUSED
+                cur.trackingState == TrackingState.REEL_ACTIVE ||
+                    cur.trackingState == TrackingState.REELS_INTERRUPTED ||
+                    cur.trackingState == TrackingState.REELS_CANDIDATE -> TrackingServiceStatus.RUNNING
+                else -> TrackingServiceStatus.STANDBY
+            }
         }
-        _liveStatus.value = cur.copy(serviceStatus = status)
     }
 
     fun startTracking() {
         scope.launch {
-            preferences.setUserStoppedTracking(false)
-            preferences.setTrackingEnabled(true)
-            stateMachine.setPaused(false, System.currentTimeMillis())
-            _liveStatus.value = _liveStatus.value.copy(isPaused = false, trackingEnabled = true)
-            recomputeServiceStatus()
+            coordinatorMutex.withLock {
+                preferences.setUserStoppedTracking(false)
+                preferences.setTrackingEnabled(true)
+                stateMachine.setPaused(false, System.currentTimeMillis())
+                val accEnabled = isAccessibilityServiceEnabledInSettings()
+                _liveStatus.update {
+                    it.copy(
+                        isPaused = false,
+                        trackingEnabled = true,
+                        accessibilityEnabledInSettings = accEnabled,
+                        lastVerificationNotice = if (accEnabled) {
+                            "Reels tracking is active."
+                        } else {
+                            "Tracking ready. Enable WrappiZ in Android Accessibility Settings to begin counting Reels."
+                        }
+                    )
+                }
+                recomputeServiceStatus()
+            }
         }
     }
 
     fun stopTracking() {
         val now = System.currentTimeMillis()
         scope.launch {
-            preferences.setUserStoppedTracking(true)
-            preferences.setTrackingEnabled(false)
-            val result = stateMachine.setPaused(true, now)
-            if (result.sessionEnded) {
-                finalizeCurrentReelAndSession(now, result.previousReelDurationMs)
+            coordinatorMutex.withLock {
+                preferences.setUserStoppedTracking(true)
+                preferences.setTrackingEnabled(false)
+                val result = stateMachine.setPaused(true, now)
+                if (result.sessionEnded || activeSessionId != null || activeReelStartedAtMs > 0L) {
+                    finalizeCurrentReelAndSession(now, result.previousReelDurationMs)
+                }
+                val disabled = ReelsAccessibilityService.requestDisableSelf()
+                updateClassificationWorker(false)
+                val accRemaining = isAccessibilityServiceEnabledInSettings() && !disabled
+                _liveStatus.update {
+                    it.copy(
+                        trackingEnabled = false,
+                        isPaused = false,
+                        accessibilityConnected = false,
+                        accessibilityEnabledInSettings = accRemaining,
+                        overlayPermissionGranted = accRemaining,
+                        trackingState = TrackingState.OUTSIDE_INSTAGRAM,
+                        detectedScreen = InstagramScreen.OUTSIDE_INSTAGRAM,
+                        currentSessionReelsCount = 0,
+                        currentSessionDurationMs = 0L,
+                        lastVerificationNotice = "Reel tracking stopped, active session saved, Scroll Island removed, and Accessibility Service disabled. Payment & IRCTC apps can now run normally."
+                    )
+                }
+                recomputeServiceStatus()
             }
-            _liveStatus.value = _liveStatus.value.copy(
-                trackingEnabled = false,
-                isPaused = false,
-                trackingState = TrackingState.OUTSIDE_INSTAGRAM,
-                detectedScreen = InstagramScreen.OUTSIDE_INSTAGRAM,
-                currentSessionReelsCount = 0
-            )
-            recomputeServiceStatus()
         }
     }
 
     fun togglePause() {
-        val nextPaused = !_liveStatus.value.isPaused
         val now = System.currentTimeMillis()
-        val result = stateMachine.setPaused(nextPaused, now)
-        _liveStatus.value = _liveStatus.value.copy(
-            isPaused = nextPaused,
-            trackingState = result.state
-        )
-        recomputeServiceStatus()
-        if (result.sessionEnded) {
-            scope.launch { finalizeCurrentReelAndSession(now, result.previousReelDurationMs) }
+        scope.launch {
+            coordinatorMutex.withLock {
+                val nextPaused = !_liveStatus.value.isPaused
+                val result = stateMachine.setPaused(nextPaused, now)
+                _liveStatus.update {
+                    it.copy(
+                        isPaused = nextPaused,
+                        trackingState = result.state
+                    )
+                }
+                recomputeServiceStatus()
+                if (nextPaused) {
+                    updateClassificationWorker(false)
+                }
+                if (result.sessionEnded) {
+                    finalizeCurrentReelAndSession(now, result.previousReelDurationMs)
+                }
+            }
         }
     }
 
@@ -448,9 +535,9 @@ class TrackingCoordinator @Inject constructor(
         if (state == TrackingState.REEL_ACTIVE || state == TrackingState.REELS_INTERRUPTED) {
             scope.launch {
                 val today = LocalDate.now().toString()
-                val scopeKey = DailyStatEntity.scopeKey(activeProfileId, today)
+                val scopeKey = DailyStatEntity.scopeKey(null, today)
                 val existing = dailyStatDao.getByScopeKey(scopeKey)
-                    ?: DailyStatEntity(scopeKey = scopeKey, profileId = activeProfileId, dateIso = today)
+                    ?: DailyStatEntity(scopeKey = scopeKey, profileId = null, dateIso = today)
                 dailyStatDao.upsert(existing.copy(trackingGapsCount = existing.trackingGapsCount + 1))
             }
             onAccessibilitySignal(
@@ -475,12 +562,14 @@ class TrackingCoordinator @Inject constructor(
         if (connected) {
             refreshSystemStatus()
             scope.launch {
-                val prefs = preferences.prefsFlow.first()
-                if (!prefs.userStoppedTracking && !prefs.trackingEnabled) {
-                    preferences.setTrackingEnabled(true)
-                    stateMachine.setPaused(false, System.currentTimeMillis())
-                    _liveStatus.value = _liveStatus.value.copy(trackingEnabled = true, isPaused = false)
-                    recomputeServiceStatus()
+                coordinatorMutex.withLock {
+                    val prefs = preferences.prefsFlow.first()
+                    if (!prefs.userStoppedTracking && !prefs.trackingEnabled) {
+                        preferences.setTrackingEnabled(true)
+                        stateMachine.setPaused(false, System.currentTimeMillis())
+                        _liveStatus.update { it.copy(trackingEnabled = true, isPaused = false) }
+                        recomputeServiceStatus()
+                    }
                 }
             }
         }
@@ -537,6 +626,66 @@ class TrackingCoordinator @Inject constructor(
         scope.launch { preferences.setOverlayTheme(theme) }
     }
 
+    fun setAppTheme(themeId: String) {
+        scope.launch {
+            preferences.setAppThemeId(themeId)
+            scheduleCloudSyncIfEligible()
+        }
+    }
+
+    fun setThemeVariant(variant: String) {
+        scope.launch {
+            preferences.setThemeVariant(variant)
+            scheduleCloudSyncIfEligible()
+        }
+    }
+
+    fun setDecorativeAnimationsEnabled(enabled: Boolean) {
+        scope.launch {
+            preferences.setDecorativeAnimationsEnabled(enabled)
+            scheduleCloudSyncIfEligible()
+        }
+    }
+
+    fun setScrollIslandInheritTheme(inherit: Boolean) {
+        scope.launch {
+            preferences.setScrollIslandInheritTheme(inherit)
+            scheduleCloudSyncIfEligible()
+        }
+    }
+
+    fun setScrollIslandCustomTheme(themeId: String) {
+        scope.launch {
+            preferences.setScrollIslandCustomThemeId(themeId)
+            scheduleCloudSyncIfEligible()
+        }
+    }
+
+    fun setWrappedExportInheritTheme(inherit: Boolean) {
+        scope.launch {
+            preferences.setWrappedExportInheritTheme(inherit)
+            scheduleCloudSyncIfEligible()
+        }
+    }
+
+    fun setWrappedExportTheme(themeId: String) {
+        scope.launch {
+            preferences.setWrappedExportThemeId(themeId)
+            scheduleCloudSyncIfEligible()
+        }
+    }
+
+    fun setThemeOnboardingCompleted(completed: Boolean) {
+        scope.launch { preferences.setThemeOnboardingCompleted(completed) }
+    }
+
+    fun restoreAppearanceDefaults() {
+        scope.launch {
+            preferences.restoreAppearanceDefaults()
+            scheduleCloudSyncIfEligible()
+        }
+    }
+
     fun setMilestonesEnabled(enabled: Boolean) {
         scope.launch { preferences.setMilestonesEnabled(enabled) }
     }
@@ -550,7 +699,20 @@ class TrackingCoordinator @Inject constructor(
     }
 
     fun setLocalOnlyMode(localOnly: Boolean) {
-        scope.launch { preferences.setLocalOnlyMode(localOnly) }
+        scope.launch {
+            if (!localOnly && _liveStatus.value.googleOwnerConflict) {
+                preferences.setLocalOnlyMode(true)
+                _liveStatus.value = _liveStatus.value.copy(
+                    localOnlyMode = true,
+                    lastVerificationNotice = "Local records belong to a previous Google account. Reset local data or sign back into the original Google account before enabling Cloud Sync."
+                )
+                return@launch
+            }
+            preferences.setLocalOnlyMode(localOnly)
+            if (!localOnly) {
+                scheduleCloudSyncIfEligible()
+            }
+        }
     }
 
     fun setExcludeUsernamesOnShare(exclude: Boolean) {
@@ -696,7 +858,8 @@ class TrackingCoordinator @Inject constructor(
             preferences.setSupabaseAccessToken("")
             _liveStatus.value = _liveStatus.value.copy(
                 googleAuthSignedIn = false,
-                lastVerificationNotice = "Signed out of Google / Supabase cloud session on this device."
+                googleOwnerConflict = false,
+                lastVerificationNotice = "Signed out of Google / Supabase cloud session on this device. Local history preserved."
             )
         }
     }
@@ -718,116 +881,143 @@ class TrackingCoordinator @Inject constructor(
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun startMetaUnifiedLoginInBrowser(launcherContext: Context) {
-        scope.launch {
-            _liveStatus.value = _liveStatus.value.copy(metaOAuthBusy = true)
-            val prefs = preferences.prefsFlow.first()
-            val url = prefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL }
-            val anon = prefs.supabaseAnonKey.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_ANON_KEY }
-            val deviceKey = preferences.getOrCreateDeviceKey()
-            val res = com.reelwrapped.app.auth.MetaUnifiedLoginManager.requestAuthorizeUrl(
-                supabaseUrl = url,
-                supabaseAnonKey = anon,
-                supabaseJwt = prefs.supabaseAccessToken,
-                deviceKey = deviceKey
-            )
-            _liveStatus.value = _liveStatus.value.copy(metaOAuthBusy = false)
-            res.onSuccess { authorizeUrl ->
-                kotlinx.coroutines.withContext(Dispatchers.Main) {
-                    com.reelwrapped.app.auth.MetaUnifiedLoginManager.launchSecureBrowser(launcherContext, authorizeUrl)
-                }
-            }.onFailure { err ->
-                _liveStatus.value = _liveStatus.value.copy(
-                    lastVerificationNotice = err.message ?: "Unable to start Meta Unified Login."
-                )
-            }
-        }
+        _liveStatus.value = _liveStatus.value.copy(
+            metaOAuthBusy = false,
+            lastVerificationNotice = "Instagram connection is no longer needed. Sign in with Google instead."
+        )
     }
 
     fun handleIncomingOAuthUri(uri: android.net.Uri) {
         val supabaseJwt = com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractSupabaseAccessTokenFromUri(uri)
         if (!supabaseJwt.isNullOrBlank()) {
             scope.launch {
-                preferences.setSupabaseAccessToken(supabaseJwt)
-                _liveStatus.value = _liveStatus.value.copy(
-                    googleAuthSignedIn = true,
-                    localOnlyMode = false,
-                    lastVerificationNotice = "Signed in with Google via Supabase Auth."
+                val prefs = preferences.prefsFlow.first()
+                val incomingSub = com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(supabaseJwt)
+                val conflict = com.reelwrapped.app.auth.MetaUnifiedLoginManager.hasGoogleAccountOwnershipConflict(
+                    prefs.googleOwnerUserId,
+                    incomingSub
                 )
-                preferences.setLocalOnlyMode(false)
-            }
-            return
-        }
-
-        val callback = com.reelwrapped.app.auth.MetaUnifiedLoginManager.parseMetaCallbackUri(uri) ?: return
-        when (callback) {
-            is com.reelwrapped.app.auth.MetaCallbackResult.Connected -> {
-                val now = System.currentTimeMillis()
-                scope.launch {
-                    coordinatorMutex.withLock {
-                        var firstConnected: InstagramProfileEntity? = null
-                        for ((idx, acct) in callback.accounts.withIndex()) {
-                            val existing = profileDao.getByIgAccountId(acct.igAccountId)
-                                ?: profileDao.getByUsername(acct.username)
-                            val entity = if (existing != null) {
-                                existing.copy(
-                                    username = acct.username,
-                                    displayName = existing.displayName.ifBlank { "@${acct.username}" },
-                                    identificationMethod = "META_UNIFIED_LOGIN",
-                                    igAccountId = acct.igAccountId,
-                                    oauthProvider = "META_UNIFIED_LOGIN",
-                                    oauthConnectedAtMs = now,
-                                    updatedAtMs = now,
-                                    lastConfirmedAtMs = now,
-                                    archivedAtMs = null
-                                )
-                            } else {
-                                InstagramProfileEntity(
-                                    id = acct.remoteProfileId ?: UUID.randomUUID().toString(),
-                                    username = acct.username,
-                                    displayName = "@${acct.username}",
-                                    identificationMethod = "META_UNIFIED_LOGIN",
-                                    igAccountId = acct.igAccountId,
-                                    oauthProvider = "META_UNIFIED_LOGIN",
-                                    oauthConnectedAtMs = now,
-                                    isPreferred = idx == 0 && knownProfilesCache.isEmpty(),
-                                    createdAtMs = now,
-                                    updatedAtMs = now,
-                                    lastConfirmedAtMs = now
-                                )
-                            }
-                            profileDao.insert(entity)
-                            if (firstConnected == null) firstConnected = entity
-                        }
-                        preferences.setProfileOnboardingCompleted(true)
-                        val updatedList = profileDao.getActiveProfiles()
-                        knownProfilesCache = updatedList
-                        _liveStatus.value = _liveStatus.value.copy(
-                            profiles = updatedList,
-                            pendingSelfVerification = false,
-                            pendingDetectedAccountForConnect = null
-                        )
-                        firstConnected?.let { primary ->
-                            val decision = attributionMachine.onProfileSelectedManually(primary, now)
-                            performAccountSwitchLocked(decision.newState, now)
-                        }
-                        val names = callback.accounts.joinToString(", ") { "@${it.username}" }
-                        _liveStatus.value = _liveStatus.value.copy(
-                            lastVerificationNotice = "Connected via Meta Unified Login: $names"
-                        )
+                preferences.setSupabaseAccessToken(supabaseJwt)
+                if (conflict) {
+                    preferences.setLocalOnlyMode(true)
+                    _liveStatus.value = _liveStatus.value.copy(
+                        googleAuthSignedIn = true,
+                        googleOwnerConflict = true,
+                        localOnlyMode = true,
+                        lastVerificationNotice = "Different Google account signed in. Local data belongs to the previous Google account; kept Local-Only to prevent cross-account upload."
+                    )
+                } else {
+                    if (!incomingSub.isNullOrBlank() && prefs.googleOwnerUserId.isBlank()) {
+                        preferences.setGoogleOwnerUserId(incomingSub)
                     }
+                    preferences.setLocalOnlyMode(false)
+                    _liveStatus.value = _liveStatus.value.copy(
+                        googleAuthSignedIn = true,
+                        googleOwnerConflict = false,
+                        localOnlyMode = false,
+                        lastVerificationNotice = "Signed in with Google via Supabase Auth."
+                    )
+                    restoreCloudAppearanceIfNewer()
+                    scheduleCloudSyncIfEligible()
                 }
             }
-            is com.reelwrapped.app.auth.MetaCallbackResult.Empty -> {
-                _liveStatus.value = _liveStatus.value.copy(lastVerificationNotice = callback.message)
-            }
-            is com.reelwrapped.app.auth.MetaCallbackResult.Cancelled -> {
-                _liveStatus.value = _liveStatus.value.copy(lastVerificationNotice = callback.message)
-            }
-            is com.reelwrapped.app.auth.MetaCallbackResult.Error -> {
-                _liveStatus.value = _liveStatus.value.copy(
-                    lastVerificationNotice = "Meta login error (${callback.code}): ${callback.message}"
-                )
+        }
+    }
+
+    private suspend fun scheduleCloudSyncIfEligible() {
+        val prefs = preferences.prefsFlow.first()
+        val url = prefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL }.trim()
+        val anon = prefs.supabaseAnonKey.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_ANON_KEY }.trim()
+        val jwt = prefs.supabaseAccessToken.trim()
+        if (prefs.localOnlyMode || jwt.isBlank() || !url.startsWith("https://") || anon.isBlank()) return
+        val incomingSub = com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(jwt)
+        if (com.reelwrapped.app.auth.MetaUnifiedLoginManager.hasGoogleAccountOwnershipConflict(prefs.googleOwnerUserId, incomingSub)) {
+            return
+        }
+        val deviceKey = preferences.getOrCreateDeviceKey()
+        val appearanceJson = com.reelwrapped.app.sync.CloudSyncWorker.buildAppearancePayloadJson(
+            appThemeId = prefs.appThemeId,
+            themeVariant = prefs.themeVariant,
+            decorativeAnimationsEnabled = prefs.decorativeAnimationsEnabled,
+            scrollIslandInheritTheme = prefs.scrollIslandInheritTheme,
+            scrollIslandCustomThemeId = prefs.scrollIslandCustomThemeId,
+            wrappedExportInheritTheme = prefs.wrappedExportInheritTheme,
+            wrappedExportThemeId = prefs.wrappedExportThemeId,
+            updatedAtMs = prefs.themeUpdatedAtMs
+        ).toString()
+        val input = androidx.work.Data.Builder()
+            .putString(com.reelwrapped.app.sync.CloudSyncWorker.KEY_SUPABASE_URL, url)
+            .putString(com.reelwrapped.app.sync.CloudSyncWorker.KEY_SUPABASE_ANON_KEY, anon)
+            .putString(com.reelwrapped.app.sync.CloudSyncWorker.KEY_AUTH_JWT, jwt)
+            .putString(com.reelwrapped.app.sync.CloudSyncWorker.KEY_DEVICE_KEY, deviceKey)
+            .putString(com.reelwrapped.app.sync.CloudSyncWorker.KEY_OWNER_USER_ID, incomingSub.orEmpty())
+            .putString(com.reelwrapped.app.sync.CloudSyncWorker.KEY_APPEARANCE_JSON, appearanceJson)
+            .build()
+        val constraints = androidx.work.Constraints.Builder()
+            .setRequiredNetworkType(androidx.work.NetworkType.CONNECTED)
+            .build()
+        val request = androidx.work.OneTimeWorkRequestBuilder<com.reelwrapped.app.sync.CloudSyncWorker>()
+            .setConstraints(constraints)
+            .setBackoffCriteria(
+                androidx.work.BackoffPolicy.EXPONENTIAL,
+                30L,
+                java.util.concurrent.TimeUnit.SECONDS
+            )
+            .setInputData(input)
+            .build()
+        runCatching {
+            androidx.work.WorkManager.getInstance(context).enqueueUniqueWork(
+                com.reelwrapped.app.sync.CloudSyncWorker.UNIQUE_SYNC_WORK_NAME,
+                androidx.work.ExistingWorkPolicy.REPLACE,
+                request
+            )
+        }
+    }
+
+    private suspend fun restoreCloudAppearanceIfNewer() {
+        val prefs = preferences.prefsFlow.first()
+        val url = prefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL }.trim().trimEnd('/')
+        val anon = prefs.supabaseAnonKey.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_ANON_KEY }.trim()
+        val jwt = prefs.supabaseAccessToken.trim()
+        val userId = com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(jwt).orEmpty()
+        if (jwt.isBlank() || !url.startsWith("https://") || anon.isBlank() || userId.isBlank()) return
+
+        runCatching {
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                val endpoint = "$url/rest/v1/profiles?select=appearance_preferences&id=eq.$userId&limit=1"
+                val conn = (java.net.URL(endpoint).openConnection() as java.net.HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                    setRequestProperty("Authorization", "Bearer $jwt")
+                    setRequestProperty("apikey", anon)
+                }
+                val code = conn.responseCode
+                val body = if (code in 200..299) {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } else ""
+                conn.disconnect()
+                if (body.startsWith("[")) {
+                    val rows = org.json.JSONArray(body)
+                    if (rows.length() > 0) {
+                        val row = rows.getJSONObject(0)
+                        val pref = row.optJSONObject("appearance_preferences")
+                        if (pref != null) {
+                            preferences.applyCloudAppearanceIfNewer(
+                                appThemeId = pref.optString("appThemeId", "SUNSET_SOCIAL"),
+                                themeVariant = pref.optString("themeVariant", "SIGNATURE"),
+                                decorativeAnimationsEnabled = pref.optBoolean("decorativeAnimationsEnabled", true),
+                                scrollIslandInheritTheme = pref.optBoolean("scrollIslandInheritTheme", true),
+                                scrollIslandCustomThemeId = pref.optString("scrollIslandCustomThemeId", "SUNSET_SOCIAL"),
+                                wrappedExportInheritTheme = pref.optBoolean("wrappedExportInheritTheme", true),
+                                wrappedExportThemeId = pref.optString("wrappedExportThemeId", "SUNSET_SOCIAL"),
+                                remoteUpdatedAtMs = pref.optLong("updatedAtMs", 0L)
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -835,24 +1025,11 @@ class TrackingCoordinator @Inject constructor(
     fun disconnectMetaProfile(profileId: String) {
         scope.launch {
             val target = profileDao.getById(profileId) ?: return@launch
-            val prefs = preferences.prefsFlow.first()
-            val url = prefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL }
-            val anon = prefs.supabaseAnonKey.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_ANON_KEY }
-            val deviceKey = preferences.getOrCreateDeviceKey()
-            com.reelwrapped.app.auth.MetaUnifiedLoginManager.requestDisconnect(
-                supabaseUrl = url,
-                supabaseAnonKey = anon,
-                supabaseJwt = prefs.supabaseAccessToken,
-                deviceKey = deviceKey,
-                profileId = profileId,
-                igAccountId = target.igAccountId,
-                deleteData = false
-            )
             profileDao.update(
                 target.copy(
                     oauthProvider = null,
                     oauthConnectedAtMs = null,
-                    identificationMethod = "USER_LINKED",
+                    identificationMethod = "HISTORICAL_PRESERVED",
                     updatedAtMs = System.currentTimeMillis()
                 )
             )
@@ -860,7 +1037,7 @@ class TrackingCoordinator @Inject constructor(
             knownProfilesCache = list
             _liveStatus.value = _liveStatus.value.copy(
                 profiles = list,
-                lastVerificationNotice = "Disconnected Meta Unified Login for @${target.username}. Local history preserved."
+                lastVerificationNotice = "Removed legacy Instagram token reference for @${target.username}. Local history preserved."
             )
         }
     }
@@ -931,40 +1108,42 @@ class TrackingCoordinator @Inject constructor(
                 if (oldProfileId == targetProfileId) return@withLock
 
                 val newAttr = if (targetProfileId == null) "UNASSIGNED" else "MANUALLY_SELECTED"
-                sessionDao.assignSessionToProfile(session.id, targetProfileId, newAttr)
-                appearanceDao.reassignSessionAppearances(session.id, targetProfileId)
-                val reelIds = appearanceDao.getReelIdsForSession(session.id).distinct()
-                if (reelIds.isNotEmpty()) {
-                    reelDao.reassignReelsByIds(reelIds, targetProfileId)
-                }
-
-                // Shift daily_stats count/duration cleanly without mixing accounts
                 val dateIso = java.time.Instant.ofEpochMilli(session.startedAtMs)
                     .atZone(java.time.ZoneId.systemDefault())
                     .toLocalDate()
                     .toString()
                 val durationMs = ((session.endedAtMs ?: session.startedAtMs) - session.startedAtMs).coerceAtLeast(0L)
 
-                val oldScopeKey = DailyStatEntity.scopeKey(oldProfileId, dateIso)
-                val oldStat = dailyStatDao.getByScopeKey(oldScopeKey)
-                if (oldStat != null) {
+                database.withTransaction {
+                    sessionDao.assignSessionToProfile(session.id, targetProfileId, newAttr)
+                    appearanceDao.reassignSessionAppearances(session.id, targetProfileId)
+                    val reelIds = appearanceDao.getReelIdsForSession(session.id).distinct()
+                    if (reelIds.isNotEmpty()) {
+                        reelDao.reassignReelsByIds(reelIds, targetProfileId)
+                    }
+
+                    // Shift daily_stats count/duration cleanly without mixing accounts
+                    val oldScopeKey = DailyStatEntity.scopeKey(oldProfileId, dateIso)
+                    val oldStat = dailyStatDao.getByScopeKey(oldScopeKey)
+                    if (oldStat != null) {
+                        dailyStatDao.upsert(
+                            oldStat.copy(
+                                totalTransitions = (oldStat.totalTransitions - session.reelCount).coerceAtLeast(0),
+                                totalDurationMs = (oldStat.totalDurationMs - durationMs).coerceAtLeast(0L)
+                            )
+                        )
+                    }
+
+                    val newScopeKey = DailyStatEntity.scopeKey(targetProfileId, dateIso)
+                    val newStat = dailyStatDao.getByScopeKey(newScopeKey)
+                        ?: DailyStatEntity(scopeKey = newScopeKey, profileId = targetProfileId, dateIso = dateIso)
                     dailyStatDao.upsert(
-                        oldStat.copy(
-                            totalTransitions = (oldStat.totalTransitions - session.reelCount).coerceAtLeast(0),
-                            totalDurationMs = (oldStat.totalDurationMs - durationMs).coerceAtLeast(0L)
+                        newStat.copy(
+                            totalTransitions = newStat.totalTransitions + session.reelCount,
+                            totalDurationMs = newStat.totalDurationMs + durationMs
                         )
                     )
                 }
-
-                val newScopeKey = DailyStatEntity.scopeKey(targetProfileId, dateIso)
-                val newStat = dailyStatDao.getByScopeKey(newScopeKey)
-                    ?: DailyStatEntity(scopeKey = newScopeKey, profileId = targetProfileId, dateIso = dateIso)
-                dailyStatDao.upsert(
-                    newStat.copy(
-                        totalTransitions = newStat.totalTransitions + session.reelCount,
-                        totalDurationMs = newStat.totalDurationMs + durationMs
-                    )
-                )
 
                 val today = LocalDate.now().toString()
                 if (dateIso == today && (oldProfileId == activeProfileId || targetProfileId == activeProfileId)) {
@@ -1159,22 +1338,30 @@ class TrackingCoordinator @Inject constructor(
         sessionTickerJob = scope.launch {
             while (isActive) {
                 delay(1_000L)
-                val status = _liveStatus.value
-                if (!status.trackingEnabled || status.isPaused || status.trackingState != TrackingState.REEL_ACTIVE) {
+                val cur = _liveStatus.value
+                val inReelsSession = cur.trackingState == TrackingState.REEL_ACTIVE ||
+                    cur.trackingState == TrackingState.REELS_INTERRUPTED
+                if (!cur.trackingEnabled || cur.isPaused || !inReelsSession) {
                     break
                 }
                 val now = System.currentTimeMillis()
-                val activeElapsed = if (activeReelStartedAtMs > 0L) (now - activeReelStartedAtMs).coerceAtLeast(0L) else 0L
-                val sessionElapsed = if (activeSessionStartedAtMs > 0L) (now - activeSessionStartedAtMs).coerceAtLeast(0L) else 0L
-                _liveStatus.value = status.copy(
-                    todayDurationMs = authoritativeTodayDurationMs + activeElapsed,
-                    currentSessionDurationMs = sessionElapsed
-                )
+                val reelStart = activeReelStartedAtMs
+                val sessStart = activeSessionStartedAtMs
+                val baseTodayDuration = authoritativeTodayDurationMs
+                val activeElapsed = if (reelStart > 0L) (now - reelStart).coerceAtLeast(0L) else 0L
+                val sessionElapsed = if (sessStart > 0L) (now - sessStart).coerceAtLeast(0L) else 0L
+                _liveStatus.update { latest ->
+                    latest.copy(
+                        todayDurationMs = baseTodayDuration + activeElapsed,
+                        currentSessionDurationMs = sessionElapsed
+                    )
+                }
             }
         }
     }
 
     fun toggleTestOverlay() {
+        if (!com.reelwrapped.app.BuildConfig.DEBUG) return
         _liveStatus.value = _liveStatus.value.copy(
             testOverlayEnabled = !_liveStatus.value.testOverlayEnabled
         )
@@ -1187,6 +1374,7 @@ class TrackingCoordinator @Inject constructor(
     }
 
     fun setUiInspectorEnabled(enabled: Boolean) {
+        if (!com.reelwrapped.app.BuildConfig.DEBUG) return
         _liveStatus.value = _liveStatus.value.copy(uiInspectorEnabled = enabled)
     }
 
@@ -1235,10 +1423,12 @@ class TrackingCoordinator @Inject constructor(
         }
 
         val result = stateMachine.onSignal(signal)
-        android.util.Log.d(
-            "ReelWrappedAcc",
-            "decision screen=${result.screen}(${result.screenConfidence}) state=${result.state} new=${result.isNewReelTransition} dup=${result.isRejectedDuplicate} nonReels=${result.isRejectedNonReels} reason=${result.reason}"
-        )
+        if (com.reelwrapped.app.BuildConfig.DEBUG) {
+            android.util.Log.d(
+                "ReelWrappedAcc",
+                "decision screen=${result.screen}(${result.screenConfidence}) state=${result.state} new=${result.isNewReelTransition} dup=${result.isRejectedDuplicate} nonReels=${result.isRejectedNonReels} reason=${result.reason}"
+            )
+        }
 
         val dumpThrottleMs = if (result.screen == InstagramScreen.INSTAGRAM_REELS) 350L else 800L
         if (com.reelwrapped.app.BuildConfig.DEBUG &&
@@ -1282,112 +1472,7 @@ class TrackingCoordinator @Inject constructor(
             }
         }
 
-        if (result.screen == InstagramScreen.INSTAGRAM_ACCOUNT_SWITCHER) {
-            lastSwitcherOpenAtMs = signal.timestampMs
-        }
-
-        val clickedWhileSwitcherActive = signal.eventType == AccessibilitySignal.EVENT_VIEW_CLICKED &&
-            !signal.clickedLabel.isNullOrBlank() &&
-            ((signal.timestampMs - lastSwitcherOpenAtMs) < 10_000L ||
-                attributionMachine.state.status == AccountAttributionStatus.SWITCH_DETECTED ||
-                signal.clickedLabel.contains("chats", ignoreCase = true))
-
-        // Independent ActiveInstagramAccountResolver (never blocks or delays Reel counting)
-        if (result.screen == InstagramScreen.INSTAGRAM_PROFILE ||
-            result.screen == InstagramScreen.INSTAGRAM_ACCOUNT_SWITCHER ||
-            clickedWhileSwitcherActive
-        ) {
-            val resolution = if (result.screen != InstagramScreen.INSTAGRAM_PROFILE &&
-                result.screen != InstagramScreen.INSTAGRAM_ACCOUNT_SWITCHER &&
-                clickedWhileSwitcherActive
-            ) {
-                ActiveInstagramAccountResolver.resolveClickedSwitcherLabel(signal.clickedLabel!!)
-            } else {
-                ActiveInstagramAccountResolver.resolve(
-                    screen = result.screen,
-                    root = signal.rootNode,
-                    clickedLabel = signal.clickedLabel
-                )
-            }
-            when (resolution.screenKind) {
-                ResolvedAccountScreenKind.EXTERNAL_PROFILE -> {
-                    if (_liveStatus.value.pendingSelfVerification) {
-                        _liveStatus.value = _liveStatus.value.copy(
-                            lastVerificationNotice = "External profile ignored (Follow button detected). Open your own Profile tab."
-                        )
-                    }
-                }
-                ResolvedAccountScreenKind.OWN_PROFILE,
-                ResolvedAccountScreenKind.ACCOUNT_SWITCHER -> {
-                    val detectedHandle = resolution.detectedUsername
-                    val candidate = if (!detectedHandle.isNullOrBlank()) {
-                        PendingAccountCandidate(
-                            username = detectedHandle,
-                            detectedAtMs = signal.timestampMs,
-                            source = resolution.source,
-                            confidence = resolution.confidence,
-                            supportingSignals = resolution.supportingSignals
-                        )
-                    } else null
-
-                    if (_liveStatus.value.pendingSelfVerification && candidate != null) {
-                        _liveStatus.value = _liveStatus.value.copy(
-                            pendingSelfVerification = false,
-                            pendingDetectedAccountForConnect = candidate,
-                            lastVerificationNotice = "Detected on this device: @${candidate.username}. Confirm in ReelWrapped."
-                        )
-                    }
-
-                    val decision = attributionMachine.onResolutionResult(
-                        resolution = resolution,
-                        knownProfiles = knownProfilesCache,
-                        declinedUsernames = declinedUsernamesCache,
-                        nowMs = signal.timestampMs
-                    )
-                    if (decision.switchTriggered) {
-                        performAccountSwitchLocked(decision.newState, signal.timestampMs)
-                        val switchedLabel = decision.newState.username?.let { "@$it" } ?: "unassigned"
-                        _liveStatus.value = _liveStatus.value.copy(
-                            pendingNewAccountCandidate = decision.pendingNewCandidate ?: _liveStatus.value.pendingNewAccountCandidate,
-                            lastVerificationNotice = if (decision.newState.activeProfileId != null) {
-                                "Automatically detected switch to $switchedLabel"
-                            } else {
-                                "Account switch suspected / unlinked account — tracking under unassigned"
-                            },
-                            detectedScreen = result.screen,
-                            trackingState = result.state
-                        )
-                        return
-                    } else {
-                        if (decision.newState != _liveStatus.value.attribution || decision.pendingNewCandidate != null) {
-                            _liveStatus.value = _liveStatus.value.copy(
-                                attribution = decision.newState,
-                                pendingNewAccountCandidate = decision.pendingNewCandidate ?: _liveStatus.value.pendingNewAccountCandidate
-                            )
-                            preferences.setActiveAttribution(
-                                decision.newState.activeProfileId,
-                                decision.newState.status.name,
-                                decision.newState.username,
-                                decision.newState.lastConfirmationAtMs,
-                                decision.newState.accountSwitchAtMs
-                            )
-                        }
-                    }
-                }
-                ResolvedAccountScreenKind.NON_IDENTITY_SURFACE -> {
-                }
-            }
-        } else if (attributionMachine.state.status == AccountAttributionStatus.SWITCH_DETECTED &&
-            signal.packageName == "com.instagram.android" &&
-            result.screen != InstagramScreen.INSTAGRAM_UNKNOWN
-        ) {
-            val decision = attributionMachine.onSwitcherClosedWithoutConfirmation(signal.timestampMs)
-            if (decision.switchTriggered) {
-                performAccountSwitchLocked(decision.newState, signal.timestampMs)
-            } else {
-                _liveStatus.value = _liveStatus.value.copy(attribution = decision.newState)
-            }
-        }
+        // Account resolution removed from critical Reel counting path; combined activity tracks under WrappiZ user.
         val isCandidate = result.screen == InstagramScreen.INSTAGRAM_REELS &&
             (signal.eventType == AccessibilitySignal.EVENT_VIEW_SCROLLED || result.isNewReelTransition)
 
@@ -1417,7 +1502,7 @@ class TrackingCoordinator @Inject constructor(
             (signal.timestampMs - activeSessionStartedAtMs).coerceAtLeast(0L)
         } else 0L
 
-        _liveStatus.value = _liveStatus.value.copy(
+        val updatedStatus = _liveStatus.value.copy(
             detectedScreen = result.screen,
             screenConfidence = result.screenConfidence,
             trackingState = result.state,
@@ -1425,6 +1510,9 @@ class TrackingCoordinator @Inject constructor(
             currentSessionDurationMs = liveSessionElapsed,
             diagnostics = nextDiag
         )
+        val nextLifecycle = computeServiceStatus(updatedStatus)
+        _liveStatus.value = updatedStatus.copy(serviceStatus = nextLifecycle)
+        updateClassificationWorker(nextLifecycle == TrackingServiceStatus.RUNNING)
 
         // Never log DMs or private conversations
         if (result.screen != InstagramScreen.INSTAGRAM_DIRECT_MESSAGES &&
@@ -1446,8 +1534,8 @@ class TrackingCoordinator @Inject constructor(
             activeSessionStartedAtMs = signal.timestampMs
             activeSessionId = sessionDao.insert(
                 TrackingSessionEntity(
-                    profileId = activeProfileId,
-                    attributionStatus = attributionMachine.state.status.name,
+                    profileId = null,
+                    attributionStatus = "COMBINED",
                     dataQualityFlag = "VERIFIED_LIVE",
                     startedAtMs = signal.timestampMs
                 )
@@ -1457,7 +1545,10 @@ class TrackingCoordinator @Inject constructor(
         if (result.state == TrackingState.REEL_ACTIVE && activeReelStartedAtMs == 0L) {
             activeReelStartedAtMs = signal.timestampMs
         }
-        updateSessionTicker(result.state == TrackingState.REEL_ACTIVE && !_liveStatus.value.isPaused)
+        updateSessionTicker(
+            (result.state == TrackingState.REEL_ACTIVE || result.state == TrackingState.REELS_INTERRUPTED) &&
+                !_liveStatus.value.isPaused
+        )
 
         if (result.isNewReelTransition) {
             if (!wasFreshEntry && activeReelStartedAtMs > 0L && activeReelStartedAtMs < signal.timestampMs) {
@@ -1502,13 +1593,14 @@ class TrackingCoordinator @Inject constructor(
                 )
             )
 
-            // Persist atomically to Room (scoped to activeProfileId)
+            // Persist atomically to Room combined scope (never double-counting historical profile rows)
             val today = LocalDate.now().toString()
-            val scopeKey = DailyStatEntity.scopeKey(activeProfileId, today)
+            val scopeKey = DailyStatEntity.scopeKey(null, today)
+            val combinedUnassignedCount = (authoritativeTodayCount - historicalOtherProfilesTodayCount).coerceAtLeast(0)
             val existingDaily = dailyStatDao.getByScopeKey(scopeKey)
-                ?: DailyStatEntity(scopeKey = scopeKey, profileId = activeProfileId, dateIso = today)
+                ?: DailyStatEntity(scopeKey = scopeKey, profileId = null, dateIso = today)
             dailyStatDao.upsert(
-                existingDaily.copy(totalTransitions = authoritativeTodayCount)
+                existingDaily.copy(totalTransitions = combinedUnassignedCount)
             )
         } else if (extracted != null && result.screen == InstagramScreen.INSTAGRAM_REELS) {
             val withinStaleWindow = (signal.timestampMs - activeReelTransitionAtMs) < 450L
@@ -1545,12 +1637,18 @@ class TrackingCoordinator @Inject constructor(
             dailyStatDao.deleteAll()
             consentDao.deleteAll()
             accessibilityLogDao.deleteAll()
+            val prefs = preferences.prefsFlow.first()
+            val currentSub = com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(prefs.supabaseAccessToken).orEmpty()
+            preferences.setGoogleOwnerUserId(currentSub)
             authoritativeTodayCount = 0
             authoritativeTodayDurationMs = 0L
+            historicalOtherProfilesTodayCount = 0
+            historicalOtherProfilesTodayDurationMs = 0L
             activeSessionReelCount = 0
             recentReelsCache.clear()
             updateSessionTicker(false)
             _liveStatus.value = _liveStatus.value.copy(
+                googleOwnerConflict = false,
                 todayReelsCount = 0,
                 currentSessionReelsCount = 0,
                 todayDurationMs = 0L,
@@ -1573,8 +1671,8 @@ class TrackingCoordinator @Inject constructor(
             sessionDao.update(
                 TrackingSessionEntity(
                     id = sessionId,
-                    profileId = activeProfileId,
-                    attributionStatus = attributionMachine.state.status.name,
+                    profileId = null,
+                    attributionStatus = "COMBINED",
                     dataQualityFlag = "VERIFIED_LIVE",
                     startedAtMs = activeSessionStartedAtMs,
                     endedAtMs = nowMs,
@@ -1585,99 +1683,257 @@ class TrackingCoordinator @Inject constructor(
         activeSessionId = null
         activeSessionStartedAtMs = 0L
         activeReelStartedAtMs = 0L
+        activeReelTransitionAtMs = 0L
+        previousReelCreator = null
+        pendingMetadata = ReelMetadataSnapshot()
         updateSessionTicker(false)
-        _liveStatus.value = _liveStatus.value.copy(currentSessionReelsCount = 0, currentSessionDurationMs = 0L)
+        updateClassificationWorker(false)
+        _liveStatus.update { cur ->
+            val next = cur.copy(currentSessionReelsCount = 0, currentSessionDurationMs = 0L)
+            next.copy(serviceStatus = computeServiceStatus(next))
+        }
+        scheduleCloudSyncIfEligible()
+    }
+
+    private fun updateClassificationWorker(active: Boolean) {
+        if (!active) {
+            classificationWorkerJob?.cancel()
+            classificationWorkerJob = null
+            // Drain stale pending tasks when entering STANDBY / PAUSED / STOPPED
+            while (classificationChannel.tryReceive().isSuccess) {
+                // dropped intentionally on lifecycle suspend
+            }
+            return
+        }
+        if (classificationWorkerJob?.isActive == true) return
+        classificationWorkerJob = scope.launch(Dispatchers.Default) {
+            for (task in classificationChannel) {
+                if (!isActive) break
+                val statusNow = _liveStatus.value.serviceStatus
+                if (statusNow == TrackingServiceStatus.PAUSED || statusNow == TrackingServiceStatus.STOPPED) {
+                    continue
+                }
+                val t0 = System.nanoTime()
+                val existing = reelDao.getById(task.reelId) ?: continue
+                if (existing.userCorrected) continue
+
+                val creator = task.snapshot.creatorUsername?.lowercase()
+                val historyMap = if (!creator.isNullOrBlank()) {
+                    creatorHistoryCache[creator] ?: run {
+                        val rows = reelDao.getHighConfidenceGenresForCreator(creator)
+                        val mapped = rows.mapNotNull { row ->
+                            val cat = GenreCategory.fromStorageKey(row.name)
+                            if (cat == GenreCategory.UNKNOWN) null else cat to row.count
+                        }.toMap()
+                        if (creatorHistoryCache.size > 150) creatorHistoryCache.clear()
+                        creatorHistoryCache[creator] = mapped
+                        mapped
+                    }
+                } else emptyMap()
+
+                val classified = GenreClassifier.classifyDetailed(task.snapshot, historyMap)
+                val secCsv = classified.secondaryCategories.joinToString(",") { it.name }
+                reelDao.updateClassification(
+                    reelId = task.reelId,
+                    primaryGenre = classified.primaryCategory.name,
+                    secondaryGenresCsv = secCsv,
+                    confidence = classified.confidence,
+                    metadataCoverage = classified.metadataCoverage,
+                    classifierVersion = classified.classifierVersion,
+                    classificationSource = classified.source.name,
+                    userCorrected = false
+                )
+                val latMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
+                _liveStatus.update { cur ->
+                    cur.copy(
+                        diagnostics = cur.diagnostics.copy(
+                            lastClassificationLatencyMs = latMs,
+                            lastDetectionConfidence = classified.confidence
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun correctReelCategory(reelId: Long, category: GenreCategory) {
+        scope.launch {
+            coordinatorMutex.withLock {
+                val target = reelDao.getById(reelId) ?: return@withLock
+                val conf = if (category == GenreCategory.UNKNOWN) 0f else 1.0f
+                val source = ClassificationSource.USER_CORRECTED.name
+                reelDao.updateClassification(
+                    reelId = reelId,
+                    primaryGenre = category.name,
+                    secondaryGenresCsv = "",
+                    confidence = conf,
+                    metadataCoverage = target.metadataCoverage,
+                    classifierVersion = GenreClassifier.CLASSIFIER_VERSION,
+                    classificationSource = source,
+                    userCorrected = true
+                )
+                val updatedEntity = target.copy(
+                    primaryGenre = category.name,
+                    secondaryGenresCsv = "",
+                    detectionConfidence = conf,
+                    classificationSource = source,
+                    classifierVersion = GenreClassifier.CLASSIFIER_VERSION,
+                    userCorrected = true
+                )
+                recentReelsCache.replaceAll { if (it.id == reelId) updatedEntity else it }
+                target.creatorUsername?.lowercase()?.let { creatorHistoryCache.remove(it) }
+            }
+        }
     }
 
     private suspend fun finalizePendingReel(dwellMs: Long, nowMs: Long) {
-        val fingerprint = MetadataFingerprintEngine.buildFingerprint(pendingMetadata)
+        val snapshot = pendingMetadata
+        val fingerprint = MetadataFingerprintEngine.buildFingerprint(snapshot)
         val history = recentReelsCache.ifEmpty {
             reelDao.getRecentReels().also { recentReelsCache = it.toMutableList() }
         }
-        val match = MetadataFingerprintEngine.matchAgainstHistory(fingerprint, pendingMetadata, history)
-        val genres = GenreClassifier.classify(pendingMetadata)
-        val primaryGenre = genres.firstOrNull()?.category?.name ?: "UNKNOWN"
-        val secondaryGenres = genres.drop(1).joinToString(",") { it.category.name }
-        val topConfidence = genres.firstOrNull()?.confidence ?: 0f
+        val match = MetadataFingerprintEngine.matchAgainstHistory(fingerprint, snapshot, history)
+        val cachedCreatorHist = snapshot.creatorUsername?.lowercase()?.let { creatorHistoryCache[it] }.orEmpty()
+        val quickClass = GenreClassifier.classifyDetailed(snapshot, cachedCreatorHist)
+        val primaryGenre = quickClass.primaryCategory.name
+        val secondaryGenres = quickClass.secondaryCategories.joinToString(",") { it.name }
+        val topConfidence = quickClass.confidence
 
         val curDiag = _liveStatus.value.diagnostics
-        val hasCreator = !pendingMetadata.creatorUsername.isNullOrBlank()
-        val hasCaption = !pendingMetadata.caption.isNullOrBlank()
-        val hasAudio = !pendingMetadata.audioTitle.isNullOrBlank()
+        val hasCreator = !snapshot.creatorUsername.isNullOrBlank()
+        val hasCaption = !snapshot.caption.isNullOrBlank()
+        val hasAudio = !snapshot.audioTitle.isNullOrBlank()
         val hasGenre = primaryGenre != "UNKNOWN"
-        _liveStatus.value = _liveStatus.value.copy(
-            diagnostics = curDiag.copy(
-                lastDetectionConfidence = topConfidence,
-                creatorSuccessCount = curDiag.creatorSuccessCount + if (hasCreator) 1 else 0,
-                captionSuccessCount = curDiag.captionSuccessCount + if (hasCaption) 1 else 0,
-                audioSuccessCount = curDiag.audioSuccessCount + if (hasAudio) 1 else 0,
-                classifiedSuccessCount = curDiag.classifiedSuccessCount + if (hasGenre) 1 else 0,
-                unknownMetadataCount = curDiag.unknownMetadataCount + if (!hasCreator && !hasCaption && !hasAudio) 1 else 0
-            )
-        )
-
-        val audioLabel = listOfNotNull(
-            pendingMetadata.audioTitle,
-            pendingMetadata.audioArtist
-        ).joinToString(" · ").ifBlank { null }
-
-        val today = LocalDate.now().toString()
-        val scopeKey = DailyStatEntity.scopeKey(activeProfileId, today)
-        val daily = dailyStatDao.getByScopeKey(scopeKey)
-            ?: DailyStatEntity(scopeKey = scopeKey, profileId = activeProfileId, dateIso = today)
-        authoritativeTodayDurationMs += dwellMs
-        _liveStatus.value = _liveStatus.value.copy(todayDurationMs = authoritativeTodayDurationMs)
-
-        val reelId: Long
-        if ((match.classification == MatchClassification.EXACT_REEL_ID_MATCH ||
-                match.classification == MatchClassification.PROBABLE_METADATA_MATCH) &&
-            match.matchedReelId != null
-        ) {
-            val existing = history.firstOrNull { it.id == match.matchedReelId }
-            if (existing != null) {
-                val updated = existing.copy(
-                    appearanceCount = existing.appearanceCount + 1,
-                    totalVisibleDurationMs = existing.totalVisibleDurationMs + dwellMs,
-                    lastSeenMs = nowMs,
-                    matchClassification = match.classification.name
-                )
-                reelDao.update(updated)
-                recentReelsCache.removeAll { it.id == existing.id }
-                recentReelsCache.add(0, updated)
-                reelId = existing.id
-            } else {
-                reelId = insertNewReel(fingerprint.fingerprintHex, primaryGenre, secondaryGenres, topConfidence, audioLabel, dwellMs, nowMs, match.classification)
-            }
-            dailyStatDao.upsert(
-                daily.copy(
-                    totalTransitions = authoritativeTodayCount,
-                    recognizedVideos = daily.recognizedVideos + 1,
-                    repeatedAppearances = daily.repeatedAppearances + 1,
-                    totalDurationMs = authoritativeTodayDurationMs
-                )
-            )
-        } else {
-            reelId = insertNewReel(fingerprint.fingerprintHex, primaryGenre, secondaryGenres, topConfidence, audioLabel, dwellMs, nowMs, match.classification)
-            dailyStatDao.upsert(
-                daily.copy(
-                    totalTransitions = authoritativeTodayCount,
-                    recognizedVideos = daily.recognizedVideos + if (fingerprint.hasSufficientSignal) 1 else 0,
-                    totalDurationMs = authoritativeTodayDurationMs
+        _liveStatus.update { latest ->
+            latest.copy(
+                diagnostics = latest.diagnostics.copy(
+                    lastDetectionConfidence = topConfidence,
+                    creatorSuccessCount = curDiag.creatorSuccessCount + if (hasCreator) 1 else 0,
+                    captionSuccessCount = curDiag.captionSuccessCount + if (hasCaption) 1 else 0,
+                    audioSuccessCount = curDiag.audioSuccessCount + if (hasAudio) 1 else 0,
+                    classifiedSuccessCount = curDiag.classifiedSuccessCount + if (hasGenre) 1 else 0,
+                    unknownMetadataCount = curDiag.unknownMetadataCount + if (!hasCreator && !hasCaption && !hasAudio) 1 else 0
                 )
             )
         }
 
-        val sessionId = activeSessionId ?: 0L
-        appearanceDao.insert(
-            ReelAppearanceEntity(
-                sessionId = sessionId,
-                recognizedReelId = reelId,
-                profileId = activeProfileId,
-                appearedAtMs = activeReelStartedAtMs,
-                visibleDurationMs = dwellMs,
-                matchClassification = match.classification.name
+        val audioLabel = listOfNotNull(
+            snapshot.audioTitle,
+            snapshot.audioArtist
+        ).joinToString(" · ").ifBlank { null }
+
+        val today = LocalDate.now().toString()
+        val scopeKey = DailyStatEntity.scopeKey(null, today)
+        authoritativeTodayDurationMs += dwellMs
+        _liveStatus.update { it.copy(todayDurationMs = authoritativeTodayDurationMs) }
+        val combinedUnassignedCount = (authoritativeTodayCount - historicalOtherProfilesTodayCount).coerceAtLeast(0)
+        val combinedUnassignedDurationMs = (authoritativeTodayDurationMs - historicalOtherProfilesTodayDurationMs).coerceAtLeast(0L)
+
+        var insertedOrUpdatedReelId = 0L
+        var needsAsyncCreatorRefinement = false
+        database.withTransaction {
+            val daily = dailyStatDao.getByScopeKey(scopeKey)
+                ?: DailyStatEntity(scopeKey = scopeKey, profileId = null, dateIso = today)
+
+            val reelId: Long
+            if ((match.classification == MatchClassification.EXACT_REEL_ID_MATCH ||
+                    match.classification == MatchClassification.PROBABLE_METADATA_MATCH) &&
+                match.matchedReelId != null
+            ) {
+                val existing = history.firstOrNull { it.id == match.matchedReelId }
+                if (existing != null) {
+                    val updated = existing.copy(
+                        appearanceCount = existing.appearanceCount + 1,
+                        totalVisibleDurationMs = existing.totalVisibleDurationMs + dwellMs,
+                        lastSeenMs = nowMs,
+                        matchClassification = match.classification.name
+                    )
+                    reelDao.update(updated)
+                    recentReelsCache.removeAll { it.id == existing.id }
+                    recentReelsCache.add(0, updated)
+                    reelId = existing.id
+                } else {
+                    reelId = insertNewReel(
+                        fingerprint.fingerprintHex,
+                        primaryGenre,
+                        secondaryGenres,
+                        topConfidence,
+                        quickClass.metadataCoverage,
+                        quickClass.classifierVersion,
+                        quickClass.source.name,
+                        audioLabel,
+                        dwellMs,
+                        nowMs,
+                        match.classification
+                    )
+                    needsAsyncCreatorRefinement = hasCreator && !hasGenre && _liveStatus.value.serviceStatus == TrackingServiceStatus.RUNNING
+                }
+                dailyStatDao.upsert(
+                    daily.copy(
+                        totalTransitions = combinedUnassignedCount,
+                        recognizedVideos = daily.recognizedVideos + 1,
+                        repeatedAppearances = daily.repeatedAppearances + 1,
+                        totalDurationMs = combinedUnassignedDurationMs
+                    )
+                )
+            } else {
+                reelId = insertNewReel(
+                    fingerprint.fingerprintHex,
+                    primaryGenre,
+                    secondaryGenres,
+                    topConfidence,
+                    quickClass.metadataCoverage,
+                    quickClass.classifierVersion,
+                    quickClass.source.name,
+                    audioLabel,
+                    dwellMs,
+                    nowMs,
+                    match.classification
+                )
+                needsAsyncCreatorRefinement = hasCreator && !hasGenre && _liveStatus.value.serviceStatus == TrackingServiceStatus.RUNNING
+                dailyStatDao.upsert(
+                    daily.copy(
+                        totalTransitions = combinedUnassignedCount,
+                        recognizedVideos = daily.recognizedVideos + if (fingerprint.hasSufficientSignal) 1 else 0,
+                        totalDurationMs = combinedUnassignedDurationMs
+                    )
+                )
+            }
+            insertedOrUpdatedReelId = reelId
+
+            val sessionId = activeSessionId ?: 0L
+            appearanceDao.insert(
+                ReelAppearanceEntity(
+                    sessionId = sessionId,
+                    recognizedReelId = reelId,
+                    profileId = null,
+                    appearedAtMs = activeReelStartedAtMs,
+                    visibleDurationMs = dwellMs,
+                    matchClassification = match.classification.name
+                )
             )
-        )
+        }
+
+        if (needsAsyncCreatorRefinement && insertedOrUpdatedReelId > 0L) {
+            updateClassificationWorker(true)
+            val sendRes = classificationChannel.trySend(ClassificationTask(insertedOrUpdatedReelId, snapshot))
+            if (!sendRes.isSuccess) {
+                _liveStatus.update { cur ->
+                    cur.copy(
+                        diagnostics = cur.diagnostics.copy(
+                            classificationQueueDroppedCount = cur.diagnostics.classificationQueueDroppedCount + 1
+                        )
+                    )
+                }
+            }
+        }
+        snapshot.creatorUsername?.lowercase()?.let { creator ->
+            if (hasGenre && topConfidence >= 0.65f) {
+                val updatedHist = creatorHistoryCache[creator].orEmpty().toMutableMap()
+                updatedHist[quickClass.primaryCategory] = (updatedHist[quickClass.primaryCategory] ?: 0) + 1
+                creatorHistoryCache[creator] = updatedHist
+            }
+        }
     }
 
     private suspend fun insertNewReel(
@@ -1685,13 +1941,16 @@ class TrackingCoordinator @Inject constructor(
         primaryGenre: String,
         secondaryGenres: String,
         confidence: Float,
+        metadataCoverage: Float,
+        classifierVersion: String,
+        classificationSource: String,
         audioLabel: String?,
         dwellMs: Long,
         nowMs: Long,
         classification: MatchClassification
     ): Long {
         val entity = RecognizedReelEntity(
-            profileId = activeProfileId,
+            profileId = null,
             dataQualityFlag = "VERIFIED_LIVE",
             contentFingerprint = fingerprintHex,
             officialReelId = pendingMetadata.officialReelId,
@@ -1706,6 +1965,10 @@ class TrackingCoordinator @Inject constructor(
             secondaryGenresCsv = secondaryGenres,
             detectionConfidence = confidence,
             matchClassification = classification.name,
+            metadataCoverage = metadataCoverage,
+            classifierVersion = classifierVersion,
+            classificationSource = classificationSource,
+            userCorrected = false,
             appearanceCount = 1,
             totalVisibleDurationMs = dwellMs,
             firstSeenMs = activeReelStartedAtMs.takeIf { it > 0L } ?: nowMs,
@@ -1720,7 +1983,7 @@ class TrackingCoordinator @Inject constructor(
     }
 
     private fun mergeMetadata(a: ReelMetadataSnapshot, b: ReelMetadataSnapshot): ReelMetadataSnapshot {
-        return ReelMetadataSnapshot(
+        val merged = ReelMetadataSnapshot(
             creatorUsername = a.creatorUsername ?: b.creatorUsername,
             caption = a.caption ?: b.caption,
             hashtags = (a.hashtags + b.hashtags).distinct(),
@@ -1730,7 +1993,9 @@ class TrackingCoordinator @Inject constructor(
             accessibleDescriptions = (a.accessibleDescriptions + b.accessibleDescriptions).distinct().take(8),
             officialReelId = a.officialReelId ?: b.officialReelId,
             officialReelUrl = a.officialReelUrl ?: b.officialReelUrl,
-            detectedLanguage = if (a.detectedLanguage != "UNKNOWN") a.detectedLanguage else b.detectedLanguage
+            detectedLanguage = if (a.detectedLanguage != "UNKNOWN") a.detectedLanguage else b.detectedLanguage,
+            rawHashtags = (a.rawHashtags + b.rawHashtags).distinct()
         )
+        return merged.copy(metadataCoverage = MetadataExtractor.computeCoverage(merged))
     }
 }

@@ -10,10 +10,16 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.IBinder
+import android.content.res.Configuration
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.toColorInt
 import com.reelwrapped.app.MainActivity
 import com.reelwrapped.app.domain.model.CounterMode
 import com.reelwrapped.app.tracking.TrackingCoordinator
+import com.reelwrapped.app.ui.theme.ThemeRegistry
+import com.reelwrapped.app.ui.theme.ThemeVariant
+import com.reelwrapped.app.ui.theme.toHexRgb
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,7 +54,12 @@ class FloatingCounterService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        ContextCompat.registerReceiver(
+            this,
+            screenReceiver,
+            IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -84,7 +95,7 @@ class FloatingCounterService : Service() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "ReelWrapped Live Counter",
+            "WrappiZ Live Counter",
             NotificationManager.IMPORTANCE_LOW
         )
         nm.createNotificationChannel(channel)
@@ -102,14 +113,21 @@ class FloatingCounterService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
 
+        val status = coordinator.liveStatus.value
+        val def = ThemeRegistry.get(status.appThemeId)
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val accentInt = def.resolveColors(def.resolveIsDark(ThemeVariant.fromKey(status.themeVariant), systemDark))
+            .primary.toHexRgb().toColorInt()
+
         val mins = durationMs / 60000L
         val statusLine = if (paused) "Tracking paused" else "Tracking active"
         val toggleLabel = if (paused) "Resume" else "Pause"
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("ReelWrapped · $reelsToday Reels detected today")
+            .setContentTitle("WrappiZ · $reelsToday Reels detected today")
             .setContentText("$mins minutes in Reels · $statusLine")
             .setSmallIcon(android.R.drawable.ic_media_play)
+            .setColor(accentInt)
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_media_pause, toggleLabel, toggleIntent)
             .setOngoing(true)

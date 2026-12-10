@@ -123,7 +123,7 @@ object InstagramExportImporter {
         reelDao: RecognizedReelDao,
         dailyStatDao: DailyStatDao
     ): Int {
-        val existingReels = reelDao.getRecentReelsForScope(targetProfileId)
+        val existingReels = reelDao.getAllReelsForScope(targetProfileId)
         val existingKeys = existingReels.map { "${it.contentFingerprint}|${it.firstSeenMs / 60_000L}" }.toMutableSet()
         var importedCount = 0
 

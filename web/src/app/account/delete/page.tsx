@@ -20,14 +20,14 @@ export default function DeleteAccountPage() {
     }
     const apiBase = process.env.NEXT_PUBLIC_BACKEND_URL ?? "";
     if (!apiBase) {
-      setStatus("Backend URL not configured. Use the Android app's Clear All Data or contact support.");
+      setStatus("Backend URL not configured. Use Profile -> Reset Data in the Android WrappiZ app or contact support.");
       return;
     }
     const res = await fetch(`${apiBase}/api/v1/account`, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${token}` },
     });
-    setStatus(res.ok ? "All cloud-synced ReelWrapped data deleted." : "Deletion failed.");
+    setStatus(res.ok ? "All cloud-synced WrappiZ data deleted." : "Deletion failed.");
   }
 
   return (
@@ -35,8 +35,8 @@ export default function DeleteAccountPage() {
       <div className="p-6 rounded-2xl bg-[#16161E] border border-[#242433] space-y-4">
         <h1 className="text-2xl font-bold text-white">Account & Data Deletion</h1>
         <p className="text-xs text-zinc-400">
-          Deleting your cloud account permanently removes all synced Reels, sessions, daily stats, and recaps.
-          Local Android data can be cleared independently inside the ReelWrapped app.
+          Deleting your cloud account permanently removes all synced Reels, sessions, daily stats, linked profiles, and recaps.
+          Local Android data can be cleared independently inside the WrappiZ app (Profile &rarr; Reset Data).
         </p>
         <button
           onClick={handleDeleteCloudData}

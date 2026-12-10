@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import androidx.core.graphics.toColorInt
+import androidx.core.net.toUri
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -25,8 +27,8 @@ sealed class MetaCallbackResult {
 }
 
 /**
- * Coordinates browser-based Meta Unified Login and Supabase Google OAuth for WrappiZ.
- * Strictly client-secret-free: never handles META_APP_SECRET or Meta access tokens on Android.
+ * Coordinates Google Sign-In via Supabase Auth for WrappiZ.
+ * Instagram OAuth / Meta Unified Login has been retired and is no longer required.
  */
 object MetaUnifiedLoginManager {
 
@@ -49,53 +51,20 @@ object MetaUnifiedLoginManager {
     }
 
     /**
-     * Calls the Supabase Edge Function `meta-oauth-start` so OAuth state is stored server-side
-     * with replay protection and optional Supabase Auth user_id binding.
+     * Instagram OAuth / Meta Unified Login is retired in WrappiZ.
      */
+    @Suppress("UNUSED_PARAMETER")
     fun requestAuthorizeUrl(
         supabaseUrl: String,
         supabaseAnonKey: String,
         supabaseJwt: String,
         deviceKey: String
     ): Result<String> {
-        val cleanUrl = supabaseUrl.trim().trimEnd('/')
-        if (cleanUrl.isBlank() || !cleanUrl.startsWith("https://")) {
-            return Result.failure(IllegalArgumentException("Configure a valid HTTPS Supabase Project URL first."))
-        }
-        return runCatching {
-            val endpoint = buildStartEndpointUrl(cleanUrl)
-            val payload = JSONObject().apply {
-                put("app_redirect_uri", APP_META_CALLBACK_URI)
-                put("device_key", deviceKey)
-            }.toString()
-
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 10_000
-                readTimeout = 12_000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                if (supabaseAnonKey.isNotBlank()) {
-                    setRequestProperty("apikey", supabaseAnonKey.trim())
-                }
-                if (supabaseJwt.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer ${supabaseJwt.trim()}")
-                }
-            }
-            conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader()?.readText().orEmpty()
-            conn.disconnect()
-            if (code !in 200..299) {
-                val errMsg = runCatching { JSONObject(body).optString("error") }.getOrNull().orEmpty()
-                throw IllegalStateException(errMsg.ifBlank { "OAuth start failed (HTTP $code)" })
-            }
-            val json = JSONObject(body)
-            val authorizeUrl = json.optString("authorizeUrl")
-            require(authorizeUrl.startsWith("https://")) { "Invalid authorizeUrl returned by server" }
-            authorizeUrl
-        }
+        return Result.failure(
+            UnsupportedOperationException(
+                "Instagram authentication has been removed. Sign in with Google instead."
+            )
+        )
     }
 
     fun requestDisconnect(
@@ -138,43 +107,17 @@ object MetaUnifiedLoginManager {
     }
 
     fun launchSecureBrowser(context: Context, url: String) {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             // Chrome Custom Tabs hint without requiring extra runtime artifacts
             putExtra("android.support.customtabs.extra.SESSION", null as Bundle?)
-            putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", android.graphics.Color.parseColor("#0D0D10"))
+            putExtra("android.support.customtabs.extra.TOOLBAR_COLOR", "#0D0D10".toColorInt())
         }
         context.startActivity(intent)
     }
 
-    fun parseMetaCallbackUri(uri: Uri): MetaCallbackResult? {
-        if (uri.scheme != "wrappiz" || uri.host != "oauth" || uri.path != "/meta/callback") {
-            return null
-        }
-        val status = uri.getQueryParameter("status").orEmpty()
-        return when (status) {
-            "connected" -> {
-                val encoded = uri.getQueryParameter("accounts").orEmpty()
-                val accounts = decodeAccountsPayload(encoded)
-                if (accounts.isEmpty()) {
-                    MetaCallbackResult.Empty("Connected, but no Instagram account metadata was returned.")
-                } else {
-                    MetaCallbackResult.Connected(accounts)
-                }
-            }
-            "cancelled" -> MetaCallbackResult.Cancelled(
-                uri.getQueryParameter("error_message") ?: "Instagram connection cancelled."
-            )
-            "empty" -> MetaCallbackResult.Empty(
-                uri.getQueryParameter("error_message")
-                    ?: "No Business or Creator Instagram account was selected in Unified Login."
-            )
-            else -> MetaCallbackResult.Error(
-                code = uri.getQueryParameter("error_code") ?: "oauth_error",
-                message = uri.getQueryParameter("error_message") ?: "Meta Unified Login failed."
-            )
-        }
-    }
+    @Suppress("UNUSED_PARAMETER")
+    fun parseMetaCallbackUri(uri: Uri): MetaCallbackResult? = null
 
     fun decodeAccountsPayload(base64UrlPayload: String): List<MetaAuthorizedAccount> {
         if (base64UrlPayload.isBlank()) return emptyList()
@@ -203,7 +146,22 @@ object MetaUnifiedLoginManager {
         if (queryToken != null) return queryToken
         val fragment = uri.fragment.orEmpty()
         if (fragment.isBlank()) return null
-        val parsedFragment = Uri.parse("https://placeholder.local/?$fragment")
+        val parsedFragment = "https://placeholder.local/?$fragment".toUri()
         return parsedFragment.getQueryParameter("access_token")?.takeIf { it.isNotBlank() }
+    }
+
+    fun extractJwtSubjectClaim(jwt: String): String? {
+        val parts = jwt.trim().split('.')
+        if (parts.size < 2) return null
+        return runCatching {
+            val decoded = String(Base64.getUrlDecoder().decode(parts[1]), Charsets.UTF_8)
+            JSONObject(decoded).optString("sub").takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    fun hasGoogleAccountOwnershipConflict(previousOwnerId: String?, incomingUserId: String?): Boolean {
+        val prev = previousOwnerId?.trim().orEmpty()
+        val next = incomingUserId?.trim().orEmpty()
+        return prev.isNotBlank() && next.isNotBlank() && prev != next
     }
 }

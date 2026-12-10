@@ -26,7 +26,10 @@ Deno.serve(async (req: Request) => {
   const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
   const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
   const supabaseServiceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-  const tokenEncryptionKey = Deno.env.get("TOKEN_ENCRYPTION_KEY") ?? "";
+  const tokenEncryptionKey =
+    Deno.env.get("OAUTH_TOKEN_ENCRYPTION_KEY") ??
+    Deno.env.get("TOKEN_ENCRYPTION_KEY") ??
+    "";
   const metaGraphVersion = Deno.env.get("META_GRAPH_VERSION") ?? DEFAULT_META_GRAPH_VERSION;
 
   if (!supabaseUrl || !supabaseServiceRoleKey) {
@@ -55,7 +58,7 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  if (!userId && (!deviceKey || deviceKey.length < 8)) {
+  if (!userId && (!deviceKey || deviceKey.length < 24)) {
     return jsonResponse({ error: "Unauthorized disconnect request" }, 401);
   }
   if (!profileId && !igAccountId) {

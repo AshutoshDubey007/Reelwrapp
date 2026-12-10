@@ -78,6 +78,7 @@ data class AccessibilitySignal(
     val fromIndex: Int = -1,
     val toIndex: Int = -1,
     val scrollY: Int = -1,
+    val scrollDeltaX: Int = 0,
     val scrollDeltaY: Int = 0,
     val clickedLabel: String? = null,
     val rootNode: AccessibilityNodeSnapshot? = null
@@ -115,6 +116,8 @@ class ReelsStateMachine(
     private var lastReelCreator: String? = null
     private var lastPagerIndex: Int = -1
     private var unknownSinceMs: Long = 0L
+    private var pendingScrollAtMs: Long = 0L
+    private var pendingScrollOldIdentityKey: String? = null
 
     fun resetActiveReelOnAccountSwitch() {
         currentState = TrackingState.OUTSIDE_INSTAGRAM
@@ -125,6 +128,8 @@ class ReelsStateMachine(
         lastReelCreator = null
         lastPagerIndex = -1
         unknownSinceMs = 0L
+        pendingScrollAtMs = 0L
+        pendingScrollOldIdentityKey = null
     }
 
     fun setPaused(paused: Boolean, timestampMs: Long): StateTransitionResult {
@@ -335,7 +340,9 @@ class ReelsStateMachine(
         val identityKey = buildStableIdentityKey(meta)
 
         if (enteringReelsFromOutside) {
-            if (identityKey != null && identityKey == lastReelIdentityKey && (signal.timestampMs - lastAcceptedTransitionAtMs) < 30_000L) {
+            pendingScrollAtMs = 0L
+            pendingScrollOldIdentityKey = null
+            if (identityKey != null && identityKey == lastReelIdentityKey && (signal.timestampMs - lastAcceptedTransitionAtMs) < 120_000L) {
                 currentState = TrackingState.REEL_ACTIVE
                 currentReelStartedAtMs = signal.timestampMs
                 if (signal.toIndex >= 0) lastPagerIndex = signal.toIndex
@@ -377,6 +384,8 @@ class ReelsStateMachine(
         currentState = TrackingState.REEL_ACTIVE
 
         if (returningFromOverlay) {
+            pendingScrollAtMs = 0L
+            pendingScrollOldIdentityKey = null
             if (identityKey == null || identityKey == lastReelIdentityKey) {
                 return StateTransitionResult(
                     state = TrackingState.REEL_ACTIVE,
@@ -393,26 +402,71 @@ class ReelsStateMachine(
             }
         }
 
+        // Confirm a previously held recycled-ViewPager scroll once delayed 2048/32 metadata swaps to a new Reel
+        if (pendingScrollAtMs > 0L) {
+            if ((signal.timestampMs - pendingScrollAtMs) <= 2_500L &&
+                identityKey != null &&
+                identityKey != pendingScrollOldIdentityKey
+            ) {
+                val transitionAt = pendingScrollAtMs
+                val dwell = if (currentReelStartedAtMs > 0L) {
+                    (transitionAt - currentReelStartedAtMs).coerceAtLeast(0L)
+                } else 0L
+                lastAcceptedTransitionAtMs = transitionAt
+                currentReelStartedAtMs = transitionAt
+                lastReelIdentityKey = identityKey
+                if (!meta.creatorUsername.isNullOrBlank()) lastReelCreator = meta.creatorUsername
+                if (signal.toIndex >= 0) lastPagerIndex = signal.toIndex
+                pendingScrollAtMs = 0L
+                pendingScrollOldIdentityKey = null
+                return StateTransitionResult(
+                    state = TrackingState.REEL_ACTIVE,
+                    screen = InstagramScreen.INSTAGRAM_REELS,
+                    screenConfidence = confidence,
+                    isNewReelTransition = true,
+                    isRejectedDuplicate = false,
+                    isRejectedNonReels = false,
+                    sessionStarted = false,
+                    sessionEnded = false,
+                    previousReelDurationMs = dwell,
+                    reason = "Confirmed recycled Reels transition via metadata change"
+                )
+            } else if ((signal.timestampMs - pendingScrollAtMs) > 2_500L) {
+                // Identity never changed -> cancelled or partial swipe snapped back to same Reel
+                pendingScrollAtMs = 0L
+                pendingScrollOldIdentityKey = null
+            }
+        }
+
         val isScrollEvent = signal.eventType == AccessibilitySignal.EVENT_VIEW_SCROLLED
-        val isClipsPagerScroll = isScrollEvent && (
+        val isHorizontalGesture = isScrollEvent &&
+            signal.scrollDeltaX != 0 &&
+            kotlin.math.abs(signal.scrollDeltaX) > kotlin.math.abs(signal.scrollDeltaY)
+        val isClipsPagerScroll = isScrollEvent && !isHorizontalGesture && (
             signal.sourceViewId == "com.instagram.android:id/clips_viewer_view_pager" ||
-                signal.sourceViewId == null ||
-                (signal.sourceViewId.contains("clips") && !signal.sourceViewId.contains("comment")) ||
+                (signal.sourceViewId != null && signal.sourceViewId.contains("clips") && !signal.sourceViewId.contains("comment")) ||
                 signal.sourceClassName?.contains("ViewPager") == true
             )
         val elapsed = signal.timestampMs - lastAcceptedTransitionAtMs
-        val pagerIndexChanged = isClipsPagerScroll && signal.toIndex >= 0 && signal.toIndex != lastPagerIndex && elapsed >= 250L
-        // Instagram 457.x reports from=N to=N on recycled Reels ViewPager swipes:
+        val sameStartAndEndIndex = signal.fromIndex >= 0 && signal.fromIndex == signal.toIndex
         val identityChanged = identityKey != null && identityKey != lastReelIdentityKey
-        val recycledPagerSwiped = isClipsPagerScroll && elapsed >= 650L && (
-            signal.sourceViewId == "com.instagram.android:id/clips_viewer_view_pager" ||
-                signal.sourceViewId?.contains("clips_viewer") == true ||
-                signal.sourceClassName?.contains("ViewPager") == true ||
-                identityChanged
+        val pagerIndexChanged = isClipsPagerScroll &&
+            signal.toIndex >= 0 &&
+            signal.toIndex != lastPagerIndex &&
+            !(sameStartAndEndIndex && lastPagerIndex == -1 && !identityChanged) &&
+            elapsed >= 250L
+        val explicitClipsPager = signal.sourceViewId == "com.instagram.android:id/clips_viewer_view_pager" ||
+            signal.sourceViewId?.contains("clips_viewer") == true ||
+            signal.sourceClassName?.contains("ViewPager") == true
+        val immediateRecycledSwipe = isClipsPagerScroll && (
+            (identityChanged && elapsed >= 250L) ||
+                (identityKey == null && explicitClipsPager && elapsed >= 650L)
             )
 
-        // Count ONLY confirmed ViewPager scroll transitions inside REEL_ACTIVE (never delayed 2048 metadata loads!)
-        if (pagerIndexChanged || recycledPagerSwiped) {
+        // Count ONLY confirmed ViewPager scroll transitions inside REEL_ACTIVE (never cancelled swipes or delayed 2048 loads!)
+        if (pagerIndexChanged || immediateRecycledSwipe) {
+            pendingScrollAtMs = 0L
+            pendingScrollOldIdentityKey = null
             val dwell = if (currentReelStartedAtMs > 0L) {
                 (signal.timestampMs - currentReelStartedAtMs).coerceAtLeast(0L)
             } else 0L
@@ -436,6 +490,31 @@ class ReelsStateMachine(
             )
         }
 
+        // Recycled ViewPager emitted from=N to=N while same Reel metadata is still on screen:
+        // hold as pending confirmation so real delayed-swap transitions count while cancelled swipes are dropped.
+        if (isClipsPagerScroll && explicitClipsPager && elapsed >= 650L && identityKey != null && identityKey == lastReelIdentityKey) {
+            if (lastPagerIndex == -1 && signal.toIndex >= 0) {
+                lastPagerIndex = signal.toIndex
+            }
+            pendingScrollAtMs = signal.timestampMs
+            pendingScrollOldIdentityKey = lastReelIdentityKey
+            return StateTransitionResult(
+                state = TrackingState.REEL_ACTIVE,
+                screen = InstagramScreen.INSTAGRAM_REELS,
+                screenConfidence = confidence,
+                isNewReelTransition = false,
+                isRejectedDuplicate = true,
+                isRejectedNonReels = false,
+                sessionStarted = false,
+                sessionEnded = false,
+                previousReelDurationMs = 0L,
+                reason = "Pending swipe confirmation (same Reel metadata still visible)"
+            )
+        }
+
+        if (lastPagerIndex == -1 && signal.toIndex >= 0) {
+            lastPagerIndex = signal.toIndex
+        }
         if (identityKey != null) {
             lastReelIdentityKey = identityKey
         }
@@ -539,10 +618,9 @@ class ReelsStateMachine(
             return InstagramScreen.INSTAGRAM_ACCOUNT_SWITCHER to 0.90f
         }
 
-        // 3. Dedicated Reels interface (source ID OR visible Reels containers OR clips_tab selected)
+        // 3. Dedicated Reels container / source (check before generic scrubber or bottom tab fallback)
         val isClipsSource = sourceViewId?.contains("clips_viewer") == true ||
-            sourceViewId?.contains("clips_item") == true ||
-            sourceViewId == "com.instagram.android:id/scrubber"
+            sourceViewId?.contains("clips_item") == true
         val hasReelsContainer = ids.any {
             it == "com.instagram.android:id/clips_viewer_view_pager" ||
                 it == "com.instagram.android:id/clips_item_overlay_component" ||
@@ -550,11 +628,21 @@ class ReelsStateMachine(
                 it == "com.instagram.android:id/clips_video_container" ||
                 it == "com.instagram.android:id/clips_author_username" ||
                 it == "com.instagram.android:id/clips_ufi_component" ||
-                it == "com.instagram.android:id/scrubber" ||
                 it == "com.instagram.android:id/root_clips_layout"
         }
         val clipsTabSelected = visibleNodes.any { it.viewIdResourceName == "com.instagram.android:id/clips_tab" && it.isSelected }
-        if (isClipsSource || hasReelsContainer || clipsTabSelected) {
+
+        // Check Profile BEFORE clipsTabSelected because opening a creator's profile from Reels keeps clips_tab selected!
+        val hasExternalProfileCta = texts.any {
+            it == "follow" || it == "following" || it == "follow back" || it == "requested"
+        }
+        val profileSignalHits = config.profileIndicators.count { kw -> texts.any { it == kw || it.startsWith("$kw ") } }
+        val profileTabSelected = visibleNodes.any { it.viewIdResourceName == "com.instagram.android:id/profile_tab" && it.isSelected }
+        if (!hasReelsContainer && !isClipsSource && (profileTabSelected || profileSignalHits >= 3 || (hasExternalProfileCta && profileSignalHits >= 2))) {
+            return InstagramScreen.INSTAGRAM_PROFILE to 0.90f
+        }
+
+        if (isClipsSource || hasReelsContainer) {
             val conf = if (hasReelsContainer) 0.95f else 0.85f
             return InstagramScreen.INSTAGRAM_REELS to conf
         }
@@ -564,7 +652,7 @@ class ReelsStateMachine(
             return InstagramScreen.INSTAGRAM_STORIES to 0.90f
         }
 
-        // 5. Home Feed (normal posts)
+        // 5. Home Feed (normal posts — check before clipsTabSelected / generic scrubber)
         if (visibleNodes.any { it.viewIdResourceName == "com.instagram.android:id/feed_tab" && it.isSelected } ||
             ids.any { it.contains("row_feed_") || it.contains("feed_header") }
         ) {
@@ -578,10 +666,13 @@ class ReelsStateMachine(
             return InstagramScreen.INSTAGRAM_EXPLORE to 0.90f
         }
 
-        // 7. Profile
-        if (visibleNodes.any { it.viewIdResourceName == "com.instagram.android:id/profile_tab" && it.isSelected } ||
-            config.profileIndicators.count { kw -> texts.any { it == kw || it.startsWith("$kw ") } } >= 3
-        ) {
+        // 7. Fallback: clips_tab selected (when no other screen matched)
+        if (clipsTabSelected) {
+            return InstagramScreen.INSTAGRAM_REELS to 0.85f
+        }
+
+        // 8. Profile fallback
+        if (profileTabSelected || profileSignalHits >= 3) {
             return InstagramScreen.INSTAGRAM_PROFILE to 0.90f
         }
 

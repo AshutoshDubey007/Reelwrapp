@@ -33,7 +33,7 @@ export default function SharedRecapPage() {
   return (
     <div className="max-w-lg mx-auto px-4 py-16">
       <div className="p-6 rounded-2xl bg-[#16161E] border border-[#242433] space-y-4">
-        <h1 className="text-2xl font-bold text-white">Shared ReelWrapped</h1>
+        <h1 className="text-2xl font-bold text-white">Shared WrappiZ</h1>
         {errorMsg ? (
           <p className="text-sm text-zinc-400">{errorMsg}</p>
         ) : (

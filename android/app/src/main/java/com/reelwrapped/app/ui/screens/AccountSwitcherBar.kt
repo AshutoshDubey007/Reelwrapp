@@ -30,6 +30,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.graphics.toColorInt
 import com.reelwrapped.app.data.local.InstagramProfileEntity
 import com.reelwrapped.app.tracking.AccountAttributionStatus
 import com.reelwrapped.app.tracking.LiveTrackingStatus
@@ -49,7 +50,7 @@ fun ActiveTrackingAccountBar(
     }
     val initial = activeProfile?.username?.firstOrNull()?.uppercaseChar()?.toString() ?: "?"
     val avatarColor = when {
-        activeProfile != null -> runCatching { Color(android.graphics.Color.parseColor(activeProfile.avatarColourHex)) }.getOrDefault(RWColors.Primary)
+        activeProfile != null -> runCatching { Color(activeProfile.avatarColourHex.toColorInt()) }.getOrDefault(RWColors.Primary)
         status.attribution.status == AccountAttributionStatus.IDENTITY_UNKNOWN ||
             status.attribution.status == AccountAttributionStatus.CONFIRMATION_REQUIRED -> RWColors.Accent
         else -> RWColors.TextSecondary
@@ -181,7 +182,7 @@ fun AnalyticsScopeFilterBar(
             onClick = { onSelectScope(AnalyticsScope.AllAccounts) }
         )
         profiles.forEach { profile ->
-            val col = runCatching { Color(android.graphics.Color.parseColor(profile.avatarColourHex)) }.getOrDefault(RWColors.Primary)
+            val col = runCatching { Color(profile.avatarColourHex.toColorInt()) }.getOrDefault(RWColors.Primary)
             ScopeChip(
                 label = "@${profile.username}",
                 selected = selectedScope == AnalyticsScope.Profile(profile.id),

@@ -45,7 +45,7 @@ data class PersistedTrackingPrefs(
     val counterMode: CounterMode = CounterMode.FLOATING_PILL,
     val counterSize: CounterSize = CounterSize.MEDIUM,
     val overlayTheme: OverlayTheme = OverlayTheme.MIDNIGHT_PURPLE,
-    val milestonesEnabled: Boolean = true,
+    val milestonesEnabled: Boolean = false,
     val overlayHapticsEnabled: Boolean = false,
     val pillX: Int = 36,
     val pillY: Int = 220,
@@ -62,7 +62,18 @@ data class PersistedTrackingPrefs(
     val supabaseUrl: String = "",
     val supabaseAnonKey: String = "",
     val supabaseAccessToken: String = "",
-    val deviceKey: String = ""
+    val googleOwnerUserId: String = "",
+    val deviceKey: String = "",
+    val appThemeId: String = "SUNSET_SOCIAL",
+    val themeVariant: String = "SIGNATURE",
+    val decorativeAnimationsEnabled: Boolean = true,
+    val scrollIslandInheritTheme: Boolean = true,
+    val scrollIslandCustomThemeId: String = "SUNSET_SOCIAL",
+    val wrappedExportInheritTheme: Boolean = true,
+    val wrappedExportThemeId: String = "SUNSET_SOCIAL",
+    val hasCompletedThemeOnboarding: Boolean = false,
+    val hasExplicitThemeSelection: Boolean = false,
+    val themeUpdatedAtMs: Long = 0L
 )
 
 @Singleton
@@ -93,7 +104,18 @@ class TrackingPreferences @Inject constructor(
         val SUPABASE_URL = stringPreferencesKey("supabase_url")
         val SUPABASE_ANON_KEY = stringPreferencesKey("supabase_anon_key")
         val SUPABASE_ACCESS_TOKEN = stringPreferencesKey("supabase_access_token")
+        val GOOGLE_OWNER_USER_ID = stringPreferencesKey("google_owner_user_id")
         val DEVICE_KEY = stringPreferencesKey("device_key")
+        val APP_THEME_ID = stringPreferencesKey("app_theme_id")
+        val THEME_VARIANT = stringPreferencesKey("theme_variant")
+        val DECORATIVE_ANIMATIONS_ENABLED = booleanPreferencesKey("decorative_animations_enabled")
+        val SCROLL_ISLAND_INHERIT_THEME = booleanPreferencesKey("scroll_island_inherit_theme")
+        val SCROLL_ISLAND_CUSTOM_THEME_ID = stringPreferencesKey("scroll_island_custom_theme_id")
+        val WRAPPED_EXPORT_INHERIT_THEME = booleanPreferencesKey("wrapped_export_inherit_theme")
+        val WRAPPED_EXPORT_THEME_ID = stringPreferencesKey("wrapped_export_theme_id")
+        val THEME_ONBOARDING_COMPLETED = booleanPreferencesKey("theme_onboarding_completed")
+        val EXPLICIT_THEME_SELECTED = booleanPreferencesKey("explicit_theme_selected")
+        val THEME_UPDATED_AT_MS = longPreferencesKey("theme_updated_at_ms")
     }
 
     val prefsFlow: Flow<PersistedTrackingPrefs> = context.trackingDataStore.data.map { prefs ->
@@ -110,7 +132,7 @@ class TrackingPreferences @Inject constructor(
             overlayTheme = runCatching {
                 OverlayTheme.valueOf(prefs[Keys.OVERLAY_THEME] ?: OverlayTheme.MIDNIGHT_PURPLE.name)
             }.getOrDefault(OverlayTheme.MIDNIGHT_PURPLE),
-            milestonesEnabled = prefs[Keys.MILESTONES_ENABLED] ?: true,
+            milestonesEnabled = prefs[Keys.MILESTONES_ENABLED] ?: false,
             overlayHapticsEnabled = prefs[Keys.OVERLAY_HAPTICS_ENABLED] ?: false,
             pillX = prefs[Keys.PILL_X] ?: 36,
             pillY = prefs[Keys.PILL_Y] ?: 220,
@@ -127,7 +149,26 @@ class TrackingPreferences @Inject constructor(
             supabaseUrl = prefs[Keys.SUPABASE_URL].orEmpty(),
             supabaseAnonKey = prefs[Keys.SUPABASE_ANON_KEY].orEmpty(),
             supabaseAccessToken = prefs[Keys.SUPABASE_ACCESS_TOKEN].orEmpty(),
-            deviceKey = prefs[Keys.DEVICE_KEY].orEmpty()
+            googleOwnerUserId = prefs[Keys.GOOGLE_OWNER_USER_ID].orEmpty(),
+            deviceKey = prefs[Keys.DEVICE_KEY].orEmpty(),
+            appThemeId = resolveMigratedAppTheme(
+                storedAppTheme = prefs[Keys.APP_THEME_ID],
+                explicitMarker = prefs[Keys.EXPLICIT_THEME_SELECTED]
+            ),
+            themeVariant = prefs[Keys.THEME_VARIANT] ?: "SIGNATURE",
+            decorativeAnimationsEnabled = prefs[Keys.DECORATIVE_ANIMATIONS_ENABLED] ?: true,
+            scrollIslandInheritTheme = prefs[Keys.SCROLL_ISLAND_INHERIT_THEME] ?: true,
+            scrollIslandCustomThemeId = com.reelwrapped.app.ui.theme.ThemeId.fromKey(
+                prefs[Keys.SCROLL_ISLAND_CUSTOM_THEME_ID] ?: "SUNSET_SOCIAL"
+            ).storageKey,
+            wrappedExportInheritTheme = prefs[Keys.WRAPPED_EXPORT_INHERIT_THEME] ?: true,
+            wrappedExportThemeId = com.reelwrapped.app.ui.theme.ThemeId.fromKey(
+                prefs[Keys.WRAPPED_EXPORT_THEME_ID] ?: "SUNSET_SOCIAL"
+            ).storageKey,
+            hasCompletedThemeOnboarding = prefs[Keys.THEME_ONBOARDING_COMPLETED] ?: false,
+            hasExplicitThemeSelection = (prefs[Keys.EXPLICIT_THEME_SELECTED] == true) ||
+                !prefs[Keys.APP_THEME_ID].isNullOrBlank(),
+            themeUpdatedAtMs = prefs[Keys.THEME_UPDATED_AT_MS] ?: 0L
         )
     }
 
@@ -220,6 +261,13 @@ class TrackingPreferences @Inject constructor(
         }
     }
 
+    suspend fun setGoogleOwnerUserId(userId: String) {
+        context.trackingDataStore.edit {
+            if (userId.isBlank()) it.remove(Keys.GOOGLE_OWNER_USER_ID)
+            else it[Keys.GOOGLE_OWNER_USER_ID] = userId.trim()
+        }
+    }
+
     suspend fun getOrCreateDeviceKey(): String {
         var resolved = ""
         context.trackingDataStore.edit { prefs ->
@@ -228,5 +276,130 @@ class TrackingPreferences @Inject constructor(
             if (existing.isBlank()) prefs[Keys.DEVICE_KEY] = resolved
         }
         return resolved
+    }
+
+    suspend fun setAppThemeId(themeId: String) {
+        val normalized = com.reelwrapped.app.ui.theme.ThemeId.fromKey(themeId).storageKey
+        context.trackingDataStore.edit {
+            it[Keys.APP_THEME_ID] = normalized
+            it[Keys.EXPLICIT_THEME_SELECTED] = true
+            it[Keys.THEME_UPDATED_AT_MS] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun setThemeVariant(variant: String) {
+        context.trackingDataStore.edit {
+            it[Keys.THEME_VARIANT] = variant
+            it[Keys.THEME_UPDATED_AT_MS] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun setDecorativeAnimationsEnabled(enabled: Boolean) {
+        context.trackingDataStore.edit {
+            it[Keys.DECORATIVE_ANIMATIONS_ENABLED] = enabled
+            it[Keys.THEME_UPDATED_AT_MS] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun setScrollIslandInheritTheme(inherit: Boolean) {
+        context.trackingDataStore.edit {
+            it[Keys.SCROLL_ISLAND_INHERIT_THEME] = inherit
+            it[Keys.THEME_UPDATED_AT_MS] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun setScrollIslandCustomThemeId(themeId: String) {
+        context.trackingDataStore.edit {
+            it[Keys.SCROLL_ISLAND_CUSTOM_THEME_ID] = themeId
+            it[Keys.THEME_UPDATED_AT_MS] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun setWrappedExportInheritTheme(inherit: Boolean) {
+        context.trackingDataStore.edit {
+            it[Keys.WRAPPED_EXPORT_INHERIT_THEME] = inherit
+            it[Keys.THEME_UPDATED_AT_MS] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun setWrappedExportThemeId(themeId: String) {
+        context.trackingDataStore.edit {
+            it[Keys.WRAPPED_EXPORT_THEME_ID] = themeId
+            it[Keys.THEME_UPDATED_AT_MS] = System.currentTimeMillis()
+        }
+    }
+
+    suspend fun setThemeOnboardingCompleted(completed: Boolean) {
+        context.trackingDataStore.edit {
+            it[Keys.THEME_ONBOARDING_COMPLETED] = completed
+        }
+    }
+
+    suspend fun restoreAppearanceDefaults() {
+        context.trackingDataStore.edit {
+            it[Keys.APP_THEME_ID] = "SUNSET_SOCIAL"
+            it[Keys.EXPLICIT_THEME_SELECTED] = true
+            it[Keys.THEME_VARIANT] = "SIGNATURE"
+            it[Keys.DECORATIVE_ANIMATIONS_ENABLED] = true
+            it[Keys.SCROLL_ISLAND_INHERIT_THEME] = true
+            it[Keys.SCROLL_ISLAND_CUSTOM_THEME_ID] = "SUNSET_SOCIAL"
+            it[Keys.WRAPPED_EXPORT_INHERIT_THEME] = true
+            it[Keys.WRAPPED_EXPORT_THEME_ID] = "SUNSET_SOCIAL"
+            it[Keys.THEME_UPDATED_AT_MS] = System.currentTimeMillis()
+        }
+    }
+
+    /**
+     * Clears explicit theme marker for test verification of pre-1.2.0 DataStore installations.
+     */
+    internal suspend fun writeRawLegacyThemeForTest(
+        appThemeId: String?,
+        scrollIslandCustomThemeId: String? = null,
+        wrappedExportThemeId: String? = null
+    ) {
+        context.trackingDataStore.edit {
+            if (appThemeId == null) it.remove(Keys.APP_THEME_ID) else it[Keys.APP_THEME_ID] = appThemeId
+            it.remove(Keys.EXPLICIT_THEME_SELECTED)
+            if (scrollIslandCustomThemeId == null) it.remove(Keys.SCROLL_ISLAND_CUSTOM_THEME_ID)
+            else it[Keys.SCROLL_ISLAND_CUSTOM_THEME_ID] = scrollIslandCustomThemeId
+            if (wrappedExportThemeId == null) it.remove(Keys.WRAPPED_EXPORT_THEME_ID)
+            else it[Keys.WRAPPED_EXPORT_THEME_ID] = wrappedExportThemeId
+        }
+    }
+
+    private fun resolveMigratedAppTheme(storedAppTheme: String?, explicitMarker: Boolean?): String {
+        if (storedAppTheme.isNullOrBlank() && explicitMarker != true) {
+            return "SUNSET_SOCIAL"
+        }
+        return com.reelwrapped.app.ui.theme.ThemeId.fromKey(storedAppTheme).storageKey
+    }
+
+    suspend fun applyCloudAppearanceIfNewer(
+        appThemeId: String,
+        themeVariant: String,
+        decorativeAnimationsEnabled: Boolean,
+        scrollIslandInheritTheme: Boolean,
+        scrollIslandCustomThemeId: String,
+        wrappedExportInheritTheme: Boolean,
+        wrappedExportThemeId: String,
+        remoteUpdatedAtMs: Long
+    ): Boolean {
+        var applied = false
+        context.trackingDataStore.edit {
+            val localUpdatedAtMs = it[Keys.THEME_UPDATED_AT_MS] ?: 0L
+            if (remoteUpdatedAtMs > localUpdatedAtMs && remoteUpdatedAtMs > 0L) {
+                it[Keys.APP_THEME_ID] = com.reelwrapped.app.ui.theme.ThemeId.fromKey(appThemeId).storageKey
+                it[Keys.EXPLICIT_THEME_SELECTED] = true
+                it[Keys.THEME_VARIANT] = themeVariant
+                it[Keys.DECORATIVE_ANIMATIONS_ENABLED] = decorativeAnimationsEnabled
+                it[Keys.SCROLL_ISLAND_INHERIT_THEME] = scrollIslandInheritTheme
+                it[Keys.SCROLL_ISLAND_CUSTOM_THEME_ID] = com.reelwrapped.app.ui.theme.ThemeId.fromKey(scrollIslandCustomThemeId).storageKey
+                it[Keys.WRAPPED_EXPORT_INHERIT_THEME] = wrappedExportInheritTheme
+                it[Keys.WRAPPED_EXPORT_THEME_ID] = com.reelwrapped.app.ui.theme.ThemeId.fromKey(wrappedExportThemeId).storageKey
+                it[Keys.THEME_UPDATED_AT_MS] = remoteUpdatedAtMs
+                applied = true
+            }
+        }
+        return applied
     }
 }

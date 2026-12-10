@@ -54,6 +54,9 @@ interface TrackingSessionDao {
     @Query("SELECT * FROM tracking_sessions ORDER BY startedAtMs DESC LIMIT 50")
     fun observeRecentSessions(): Flow<List<TrackingSessionEntity>>
 
+    @Query("SELECT * FROM tracking_sessions ORDER BY startedAtMs DESC")
+    fun observeAllSessions(): Flow<List<TrackingSessionEntity>>
+
     @Query("SELECT * FROM tracking_sessions WHERE (:profileId IS NULL AND profileId IS NULL) OR profileId = :profileId ORDER BY startedAtMs DESC LIMIT 50")
     suspend fun getSessionsForScope(profileId: String?): List<TrackingSessionEntity>
 
@@ -81,8 +84,14 @@ interface RecognizedReelDao {
     @Query("SELECT * FROM recognized_reels WHERE (:profileId IS NULL AND profileId IS NULL) OR profileId = :profileId ORDER BY lastSeenMs DESC LIMIT 120")
     suspend fun getRecentReelsForScope(profileId: String?): List<RecognizedReelEntity>
 
+    @Query("SELECT * FROM recognized_reels WHERE (:profileId IS NULL AND profileId IS NULL) OR profileId = :profileId ORDER BY lastSeenMs DESC")
+    suspend fun getAllReelsForScope(profileId: String?): List<RecognizedReelEntity>
+
     @Query("SELECT * FROM recognized_reels ORDER BY lastSeenMs DESC LIMIT 200")
     fun observeRecentReels(): Flow<List<RecognizedReelEntity>>
+
+    @Query("SELECT * FROM recognized_reels ORDER BY lastSeenMs DESC")
+    fun observeAllReels(): Flow<List<RecognizedReelEntity>>
 
     @Query("SELECT * FROM recognized_reels WHERE appearanceCount > 1 ORDER BY appearanceCount DESC LIMIT 20")
     fun observeRepeatedReels(): Flow<List<RecognizedReelEntity>>
@@ -122,6 +131,46 @@ interface RecognizedReelDao {
     )
     fun observeTopGenres(): Flow<List<NameCountTuple>>
 
+    @Query("SELECT * FROM recognized_reels WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): RecognizedReelEntity?
+
+    @Query(
+        """
+        UPDATE recognized_reels
+        SET primaryGenre = :primaryGenre,
+            secondaryGenresCsv = :secondaryGenresCsv,
+            detectionConfidence = :confidence,
+            metadataCoverage = :metadataCoverage,
+            classifierVersion = :classifierVersion,
+            classificationSource = :classificationSource,
+            userCorrected = :userCorrected
+        WHERE id = :reelId
+        """
+    )
+    suspend fun updateClassification(
+        reelId: Long,
+        primaryGenre: String,
+        secondaryGenresCsv: String,
+        confidence: Float,
+        metadataCoverage: Float,
+        classifierVersion: String,
+        classificationSource: String,
+        userCorrected: Boolean
+    )
+
+    @Query(
+        """
+        SELECT primaryGenre AS name, SUM(appearanceCount) AS count, SUM(totalVisibleDurationMs) AS durationMs
+        FROM recognized_reels
+        WHERE LOWER(creatorUsername) = LOWER(:creatorUsername)
+          AND primaryGenre != 'UNKNOWN'
+          AND primaryGenre != 'OTHER'
+          AND (detectionConfidence >= 0.65 OR userCorrected = 1)
+        GROUP BY primaryGenre
+        """
+    )
+    suspend fun getHighConfidenceGenresForCreator(creatorUsername: String): List<NameCountTuple>
+
     @Query("UPDATE recognized_reels SET profileId = :newProfileId WHERE id IN (:ids)")
     suspend fun reassignReelsByIds(ids: List<Long>, newProfileId: String?)
 
@@ -160,6 +209,9 @@ interface DailyStatDao {
 
     @Query("SELECT * FROM daily_stats WHERE dateIso = :dateIso AND ((:profileId IS NULL AND profileId IS NULL) OR profileId = :profileId) LIMIT 1")
     suspend fun getByDateAndProfile(dateIso: String, profileId: String?): DailyStatEntity?
+
+    @Query("SELECT * FROM daily_stats WHERE dateIso = :dateIso")
+    suspend fun getAllByDate(dateIso: String): List<DailyStatEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(stat: DailyStatEntity)
