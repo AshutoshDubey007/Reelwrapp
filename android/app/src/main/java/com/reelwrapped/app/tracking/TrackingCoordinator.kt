@@ -242,6 +242,7 @@ class TrackingCoordinator @Inject constructor(
     private var sessionTickerJob: Job? = null
 
     init {
+        activeInstance = java.lang.ref.WeakReference(this)
         refreshSystemStatus()
         observePreferences()
         observeActiveProfiles()
@@ -503,6 +504,22 @@ class TrackingCoordinator @Inject constructor(
     }
 
     companion object {
+        @Volatile
+        private var activeInstance: java.lang.ref.WeakReference<TrackingCoordinator> =
+            java.lang.ref.WeakReference(null)
+
+        fun stopFromWidget(): Boolean {
+            val inst = activeInstance.get() ?: return false
+            inst.stopTracking()
+            return true
+        }
+
+        fun armFromWidget(): Boolean {
+            val inst = activeInstance.get() ?: return false
+            inst.startTracking()
+            return true
+        }
+
         @JvmStatic
         fun computeServiceStatus(cur: LiveTrackingStatus): TrackingServiceStatus {
             return when {
@@ -624,6 +641,7 @@ class TrackingCoordinator @Inject constructor(
     fun onServiceDisconnected(timestampMs: Long = System.currentTimeMillis()) {
         setAccessibilityConnected(false)
         pauseMonotonicInterval()
+        scheduleWidgetRefresh(coalesceMs = 250L)
         scope.launch {
             coordinatorMutex.withLock {
                 if (!activeGenerationFinalized || activeSessionId != null || activeReelStartedAtMs > 0L) {
@@ -647,13 +665,15 @@ class TrackingCoordinator @Inject constructor(
             scope.launch {
                 coordinatorMutex.withLock {
                     val prefs = preferences.prefsFlow.first()
-                    if (!prefs.userStoppedTracking && !prefs.trackingEnabled) {
+                    if (prefs.userStoppedTracking || !prefs.trackingEnabled) {
+                        preferences.setUserStoppedTracking(false)
                         preferences.setTrackingEnabled(true)
                         stateMachine.setPaused(false, System.currentTimeMillis())
                         _liveStatus.update { it.copy(trackingEnabled = true, isPaused = false) }
                         recomputeServiceStatus()
                     }
                 }
+                scheduleWidgetRefresh(coalesceMs = 250L)
             }
         }
     }

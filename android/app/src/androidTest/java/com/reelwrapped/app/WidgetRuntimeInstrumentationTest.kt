@@ -197,15 +197,35 @@ class WidgetRuntimeInstrumentationTest {
             val largeView = largeRv.apply(context, FrameLayout(context))
             assertThat(largeView.findViewById<View>(R.id.widget_root).contentDescription.toString()).contains("125,450")
 
-            // Verify config isolation & non-destructive deletion
-            WidgetConfigStore.saveConfig(context, WidgetConfig(appWidgetId = 903, backgroundStyle = WidgetBackgroundStyle.MINIMAL_TRANSPARENT))
-            assertThat(WidgetConfigStore.getConfig(context, 903, WrappizWidgetType.DAILY_COUNTER).backgroundStyle)
-                .isEqualTo(WidgetBackgroundStyle.MINIMAL_TRANSPARENT)
+            // Verify config isolation, quick toggle persistence & non-destructive deletion
+            WidgetConfigStore.saveConfig(
+                context,
+                WidgetConfig(appWidgetId = 903, backgroundStyle = WidgetBackgroundStyle.MINIMAL_TRANSPARENT, showQuickToggle = false)
+            )
+            val saved903 = WidgetConfigStore.getConfig(context, 903, WrappizWidgetType.DAILY_COUNTER)
+            assertThat(saved903.backgroundStyle).isEqualTo(WidgetBackgroundStyle.MINIMAL_TRANSPARENT)
+            assertThat(saved903.showQuickToggle).isFalse()
             WidgetConfigStore.deleteConfigs(context, intArrayOf(903))
             assertThat(db.dailyStatDao().getByScopeKey(DailyStatEntity.scopeKey(null, today.toString()))?.totalTransitions)
                 .isEqualTo(125_450)
 
-            // Midnight date-change receiver safely handles broadcast without crashing
+            // Verify quick toggle pill state & safe ACTION_TOGGLE_TRACKING / DATE_CHANGED broadcasts
+            val togglePill = largeView.findViewById<TextView>(R.id.widget_toggle_pill)
+            assertThat(togglePill.visibility).isEqualTo(View.VISIBLE)
+            assertThat(togglePill.text.toString()).isEqualTo("Turn Off")
+            val stoppedView = WrappizWidgetRenderer.buildRemoteViews(
+                context,
+                WidgetConfig(appWidgetId = 904, widgetType = WrappizWidgetType.DAILY_COUNTER),
+                loaded.copy(trackingEnabled = false, trackingStatus = TrackingServiceStatus.STOPPED),
+                minWidthDp = 160,
+                minHeightDp = 150
+            ).apply(context, FrameLayout(context))
+            assertThat(stoppedView.findViewById<TextView>(R.id.widget_toggle_pill).text.toString()).isEqualTo("Turn On")
+
+            com.reelwrapped.app.widget.WrappizDailyCounterWidgetProvider().onReceive(
+                context,
+                Intent(WrappizWidgetRenderer.ACTION_TOGGLE_TRACKING)
+            )
             val receiver = WidgetDateChangeReceiver()
             receiver.onReceive(context, Intent(Intent.ACTION_DATE_CHANGED))
         } finally {

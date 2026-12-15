@@ -102,6 +102,7 @@ object WidgetConfigStore {
         put("showDuration", config.showDuration)
         put("showComparison", config.showComparison)
         put("showTrackingStatus", config.showTrackingStatus)
+        put("showQuickToggle", config.showQuickToggle)
         put("density", config.density.storageKey)
         put("privacyMode", config.privacyMode)
         put("illustrationMode", config.illustrationMode.storageKey)
@@ -124,6 +125,7 @@ object WidgetConfigStore {
             showDuration = obj.optBoolean("showDuration", true),
             showComparison = obj.optBoolean("showComparison", true),
             showTrackingStatus = obj.optBoolean("showTrackingStatus", true),
+            showQuickToggle = obj.optBoolean("showQuickToggle", true),
             density = WidgetDensity.fromKey(obj.optString("density")),
             privacyMode = obj.optBoolean("privacyMode", false),
             illustrationMode = WidgetIllustrationMode.fromKey(obj.optString("illustrationMode")),

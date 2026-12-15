@@ -143,6 +143,24 @@
                 android:layout_weight="1"
                 android:importantForAccessibility="no"
                 android:scaleType="fitCenter" />
+
+            <TextView
+                android:id="@+id/widget_toggle_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="end"
+                android:layout_marginTop="3dp"
+                android:background="@drawable/wrappiz_widget_toggle_pill_bg"
+                android:clickable="true"
+                android:contentDescription="@string/cd_toggle_tracking_widget"
+                android:focusable="true"
+                android:maxLines="1"
+                android:paddingHorizontal="9dp"
+                android:paddingVertical="3dp"
+                android:textSize="9.5sp"
+                android:textStyle="bold"
+                tools:ignore="SmallSp"
+                tools:text="Turn Off" />
         </LinearLayout>
     </LinearLayout>
 </RelativeLayout>

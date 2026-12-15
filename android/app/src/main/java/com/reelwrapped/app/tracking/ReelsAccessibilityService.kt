@@ -107,16 +107,20 @@ class ReelsAccessibilityService : AccessibilityService() {
             return
         }
 
-        val curState = coordinator.liveStatus.value.trackingState
+        val live = coordinator.liveStatus.value
+        val curState = live.trackingState
         if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
             lastScrollEventAtMs = now
         }
-        // Throttle extreme 2048 burst floods (>13Hz) while never delaying post-scroll metadata loads (280ms grace)
-        if (isContentChanged &&
-            curState == TrackingState.REEL_ACTIVE &&
-            (now - lastContentEventAtMs) < 75L &&
-            (now - lastScrollEventAtMs) > 280L &&
-            !coordinator.liveStatus.value.uiInspectorEnabled
+        if (ReelsEventThrottle.shouldSkipHotEvent(
+                trackingState = curState,
+                isPaused = live.isPaused,
+                uiInspectorEnabled = live.uiInspectorEnabled,
+                eventType = event.eventType,
+                fromIndex = event.fromIndex,
+                toIndex = event.toIndex,
+                nowMs = now
+            )
         ) {
             return
         }
@@ -132,8 +136,11 @@ class ReelsAccessibilityService : AccessibilityService() {
         val sourceClassName = srcNode?.className?.toString() ?: event.className?.toString()
         val isScrollableSource = srcNode?.isScrollable == true
         val visited = intArrayOf(0)
-        val fastPathDepth = if (curState == TrackingState.REEL_ACTIVE && isContentChanged) 14 else MAX_DEPTH
-        val fastPathNodes = if (curState == TrackingState.REEL_ACTIVE && isContentChanged) 140 else MAX_NODES
+        val useFastReelsPath = curState == TrackingState.REEL_ACTIVE &&
+            !live.uiInspectorEnabled &&
+            (isContentChanged || event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED)
+        val fastPathDepth = if (useFastReelsPath) 14 else MAX_DEPTH
+        val fastPathNodes = if (useFastReelsPath) 110 else MAX_NODES
         val snapshot = rootInfo?.let {
             toSnapshot(it, displayBounds.widthPixels, displayBounds.heightPixels, depth = 0, visited = visited, maxDepth = fastPathDepth, maxNodes = fastPathNodes)
         }

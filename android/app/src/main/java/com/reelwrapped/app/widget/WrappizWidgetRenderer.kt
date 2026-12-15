@@ -48,6 +48,7 @@ object WrappizWidgetRenderer {
     const val DEST_TRACKING_SETTINGS = "TRACKING_SETTINGS"
 
     const val ACTION_REFRESH_WIDGET = "com.reelwrapped.app.ACTION_REFRESH_WIDGET"
+    const val ACTION_TOGGLE_TRACKING = "com.reelwrapped.app.ACTION_TOGGLE_TRACKING"
     const val EXTRA_REFRESH_WIDGET_ID = "wrappiz_refresh_widget_id"
 
     enum class WidgetSizeBucket(val layoutRes: Int) {
@@ -353,6 +354,51 @@ object WrappizWidgetRenderer {
             (bucket == WidgetSizeBucket.TWO_BY_ONE && config.widgetType != WrappizWidgetType.MINIMAL_COUNTER)
         rv.setViewVisibility(R.id.widget_refresh_btn, if (showRefresh) View.VISIBLE else View.GONE)
         rv.setInt(R.id.widget_refresh_btn, "setColorFilter", palette.mutedInt)
+
+        // Quick 1-tap Tracking & Accessibility Permission toggle pill (disabled cleanly on 1x1 or when turned off)
+        val showToggle = config.showQuickToggle && !isMicro
+        if (!showToggle) {
+            rv.setViewVisibility(R.id.widget_toggle_pill, View.GONE)
+        } else {
+            val isPermissionActive = stats.trackingEnabled &&
+                stats.trackingStatus != TrackingServiceStatus.STOPPED &&
+                stats.trackingStatus != TrackingServiceStatus.WAITING_FOR_ACCESSIBILITY
+            rv.setViewVisibility(R.id.widget_toggle_pill, View.VISIBLE)
+            rv.setTextViewText(R.id.widget_toggle_pill, if (isPermissionActive) "Turn Off" else "Turn On")
+            rv.setTextColor(R.id.widget_toggle_pill, if (isPermissionActive) palette.primaryInt else palette.inkInt)
+            rv.setContentDescription(
+                R.id.widget_toggle_pill,
+                if (isPermissionActive) {
+                    "Turn off tracking and disable accessibility permission"
+                } else {
+                    "Open accessibility settings to turn tracking back on"
+                }
+            )
+            if (isPermissionActive) {
+                val toggleOffIntent = Intent(context, WidgetRefreshCoordinator.providerClassFor(config.widgetType)).apply {
+                    action = ACTION_TOGGLE_TRACKING
+                    putExtra(EXTRA_REFRESH_WIDGET_ID, config.appWidgetId)
+                }
+                val toggleOffPi = PendingIntent.getBroadcast(
+                    context,
+                    config.appWidgetId.coerceAtLeast(1) * 10 + 3,
+                    toggleOffIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                rv.setOnClickPendingIntent(R.id.widget_toggle_pill, toggleOffPi)
+            } else {
+                val enableIntent = Intent(context, WidgetEnableAccessibilityActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+                val enablePi = PendingIntent.getActivity(
+                    context,
+                    config.appWidgetId.coerceAtLeast(1) * 10 + 4,
+                    enableIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                rv.setOnClickPendingIntent(R.id.widget_toggle_pill, enablePi)
+            }
+        }
 
         // Click -> deep link directly into WrappiZ destination
         val destination = destinationFor(config, stats)

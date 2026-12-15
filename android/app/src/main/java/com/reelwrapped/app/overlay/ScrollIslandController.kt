@@ -174,9 +174,18 @@ class ScrollIslandController(
 
     private var viewState: IslandViewState = IslandViewState.COMPACT
     private var lastRenderedCount: Int = -1
+    private var lastRenderedCountLabel: String? = null
+    private var lastRenderedTimerLabel: String? = null
+    private var lastRenderedTestVisible: Int = -1
+    private var lastRenderedDotColor: Int = Int.MIN_VALUE
+    private var lastRenderedExpandedMetrics: String? = null
+    private var lastRenderedExpandedStatus: String? = null
+    private var lastRenderedPauseLabel: String? = null
     private var lastAppliedOverlayStyle: ThemeOverlayStyle? = null
     private var lastAppliedSize: CounterSize? = null
+    private var lastAppliedOpacityPercent: Int = -1
     private var lastAppliedViewState: IslandViewState? = null
+    private var dotDrawable: GradientDrawable? = null
     private var snapAnimator: ValueAnimator? = null
 
     fun render(status: LiveTrackingStatus, shouldShow: Boolean) {
@@ -480,7 +489,11 @@ class ScrollIslandController(
 
     private fun applyThemeAndSize(style: ThemeOverlayStyle, size: CounterSize, opacityPercent: Int) {
         val root = rootContainer ?: return
-        root.alpha = opacityPercent.coerceIn(50, 100) / 100f
+        val clampedOpacity = opacityPercent.coerceIn(50, 100)
+        if (lastAppliedOpacityPercent != clampedOpacity) {
+            lastAppliedOpacityPercent = clampedOpacity
+            root.alpha = clampedOpacity / 100f
+        }
 
         if (lastAppliedOverlayStyle == style && lastAppliedSize == size && lastAppliedViewState == viewState) return
         lastAppliedOverlayStyle = style
@@ -547,11 +560,22 @@ class ScrollIslandController(
         }
         lastRenderedCount = count
 
-        val nf = java.text.NumberFormat.getIntegerInstance()
-        val formattedCount = nf.format(count)
-        countView?.text = if (viewState == IslandViewState.BUBBLE) formattedCount else "$formattedCount Reels"
-        timerView?.text = context.getString(R.string.scroll_island_timer_dot, timeLabel)
-        testTagView?.visibility = if (status.testOverlayEnabled) View.VISIBLE else View.GONE
+        val formattedCount = java.text.NumberFormat.getIntegerInstance().format(count)
+        val countLabel = if (viewState == IslandViewState.BUBBLE) formattedCount else "$formattedCount Reels"
+        if (lastRenderedCountLabel != countLabel) {
+            lastRenderedCountLabel = countLabel
+            countView?.text = countLabel
+        }
+        val timerLabel = context.getString(R.string.scroll_island_timer_dot, timeLabel)
+        if (lastRenderedTimerLabel != timerLabel) {
+            lastRenderedTimerLabel = timerLabel
+            timerView?.text = timerLabel
+        }
+        val testVisibility = if (status.testOverlayEnabled) View.VISIBLE else View.GONE
+        if (lastRenderedTestVisible != testVisibility) {
+            lastRenderedTestVisible = testVisibility
+            testTagView?.visibility = testVisibility
+        }
 
         val dotColor = when {
             status.diagnostics.lastRuntimeError != "None" -> "#C84444".toColorInt()
@@ -559,18 +583,31 @@ class ScrollIslandController(
             status.detectedScreen == InstagramScreen.INSTAGRAM_REELS && status.trackingState == TrackingState.REEL_ACTIVE -> "#34805D".toColorInt()
             else -> mutedTextFallback(status)
         }
-        statusDot?.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(dotColor)
+        if (lastRenderedDotColor != dotColor) {
+            lastRenderedDotColor = dotColor
+            val bg = dotDrawable ?: GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+            }.also {
+                dotDrawable = it
+                statusDot?.background = it
+            }
+            bg.setColor(dotColor)
         }
 
-        expandedHeaderView?.text = context.getString(R.string.scroll_island_title)
-        expandedMetricsView?.text = context.resources.getQuantityString(
+        val headerTitle = context.getString(R.string.scroll_island_title)
+        if (expandedHeaderView?.text?.toString() != headerTitle) {
+            expandedHeaderView?.text = headerTitle
+        }
+        val metricsLabel = context.resources.getQuantityString(
             R.plurals.scroll_island_expanded_metrics,
             count,
             count,
             timeLabel
         )
+        if (lastRenderedExpandedMetrics != metricsLabel) {
+            lastRenderedExpandedMetrics = metricsLabel
+            expandedMetricsView?.text = metricsLabel
+        }
         val statusText = when {
             status.testOverlayEnabled -> "Test Mode (Overlay Verification)"
             status.isPaused -> "Tracking paused"
@@ -579,8 +616,15 @@ class ScrollIslandController(
             status.detectedScreen == InstagramScreen.INSTAGRAM_REELS -> "Tracking active · ${status.lastDetectedSummary}"
             else -> "Waiting for Reels"
         }
-        expandedStatusView?.text = statusText
-        expandedPauseBtn?.text = if (status.isPaused) "Resume" else "Pause"
+        if (lastRenderedExpandedStatus != statusText) {
+            lastRenderedExpandedStatus = statusText
+            expandedStatusView?.text = statusText
+        }
+        val pauseLabel = if (status.isPaused) "Resume" else "Pause"
+        if (lastRenderedPauseLabel != pauseLabel) {
+            lastRenderedPauseLabel = pauseLabel
+            expandedPauseBtn?.text = pauseLabel
+        }
 
         updatePanelVisibility(animate = false)
     }
@@ -642,10 +686,14 @@ class ScrollIslandController(
         val isExpanded = viewState == IslandViewState.EXPANDED
         val isBubble = viewState == IslandViewState.BUBBLE
 
-        compactRow?.visibility = if (isExpanded) View.GONE else View.VISIBLE
-        expandedPanel?.visibility = if (isExpanded) View.VISIBLE else View.GONE
-        timerView?.visibility = if (isBubble) View.GONE else View.VISIBLE
-        statusDot?.visibility = if (isBubble) View.GONE else View.VISIBLE
+        val compactVis = if (isExpanded) View.GONE else View.VISIBLE
+        if (compactRow?.visibility != compactVis) compactRow?.visibility = compactVis
+        val expandedVis = if (isExpanded) View.VISIBLE else View.GONE
+        if (expandedPanel?.visibility != expandedVis) expandedPanel?.visibility = expandedVis
+        val timerVis = if (isBubble) View.GONE else View.VISIBLE
+        if (timerView?.visibility != timerVis) timerView?.visibility = timerVis
+        val dotVis = if (isBubble) View.GONE else View.VISIBLE
+        if (statusDot?.visibility != dotVis) statusDot?.visibility = dotVis
 
         if (animate && ValueAnimator.areAnimatorsEnabled()) {
             rootContainer?.apply {
@@ -677,9 +725,18 @@ class ScrollIslandController(
         rootContainer = null
         layoutParams = null
         lastRenderedCount = -1
+        lastRenderedCountLabel = null
+        lastRenderedTimerLabel = null
+        lastRenderedTestVisible = -1
+        lastRenderedDotColor = Int.MIN_VALUE
+        lastRenderedExpandedMetrics = null
+        lastRenderedExpandedStatus = null
+        lastRenderedPauseLabel = null
         lastAppliedOverlayStyle = null
         lastAppliedSize = null
+        lastAppliedOpacityPercent = -1
         lastAppliedViewState = null
+        dotDrawable = null
         onStatusChanged("DETACHED", requestedVisible)
     }
 

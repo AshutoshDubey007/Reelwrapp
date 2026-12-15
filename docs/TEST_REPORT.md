@@ -1,15 +1,15 @@
 # Test Report — WrappiZ (ReelWrapped)
 
-**Last Verified**: 2026-12-14  
-**Scope**: Responsive 10-Provider Home-Screen Widget Redesign (`1×1`..`4×3`, `OPTION_APPWIDGET_SIZES`, `WidgetBackgroundStyle`, `WidgetDateChangeReceiver`), Tracking Integrity & Count Reconciliation (`MIGRATION_6_7` + `appearanceUuid`), Generation-Isolated Metadata, Monotonic Active-Interval Timing, Classifier Ambiguity Guards & Scroll DNA Thresholds
+**Last Verified**: 2026-12-15  
+**Scope**: Scroll-Time Accessibility Burst Throttling (`ReelsEventThrottle`), Overlay Render Diffing (`ScrollIslandController`), `+2` Fling-Settle Double-Count Fix (`ReelsStateMachine`), 1-Tap Widget Permission Toggle, and Tracking Integrity (`MIGRATION_6_7` + `appearanceUuid`)
 
 ## 1. Android Automated Unit Tests, Instrumentation Suite, Lint & Release Builds
 
-Executed after final code and test edits via `.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon` (JDK `21.0.13.1+2`, Gradle `8.13`, AGP `8.9.1`, `compileSdk 36`, `targetSdk 36`, `minSdk 29`):
-- **Result (`testDebugUnitTest lintDebug assembleDebug assembleRelease`)**: `BUILD SUCCESSFUL` in `4m 58s`, **0 compiler errors**.
-- **Unit Tests (`testDebugUnitTest`)**: **62/62 test cases passed across 17 suites, 0 failures, 0 errors, 0 skipped.**
+Executed after final code and test edits via `.\gradlew.bat testDebugUnitTest lintDebug assembleDebug --no-daemon` and `.\gradlew.bat assembleRelease --no-daemon` (JDK `21.0.13.1+2`, Gradle `8.13`, AGP `8.9.1`, `compileSdk 36`, `targetSdk 36`, `minSdk 29`):
+- **Result (`testDebugUnitTest lintDebug assembleDebug` + `assembleRelease`)**: `BUILD SUCCESSFUL` (`3m 19s` + `3m 27s`), **0 compiler errors** (2026-12-15).
+- **Unit Tests (`testDebugUnitTest`)**: **65/65 test cases passed across 17 suites, 0 failures, 0 errors, 0 skipped** (including 3 new regression tests for `ViewPager2` fling-settle `+2` prevention, delayed index catch-up deduplication, and `ReelsEventThrottle` burst filtering).
 - **Classification Benchmark (`ClassificationBenchmarkTest`)**: Evaluated across **704** held-out EN/HI/Hinglish examples (`27` categories): **`97.16%` acceptable accuracy**, **`0.9768` Macro F1**, **`0.9844` Macro Precision**, **`100.0%` `UNKNOWN` specificity (`0` generic-viral FP)**, **`89.77%` coverage**, **`1.19 ms/Reel`**.
-- **Instrumentation Tests (`androidTest/`, `connectedDebugAndroidTest` on `Medium_Phone_API_37.0(AVD) - 17`)**: **5/5 test methods PASSED (`WrappizInstrumentedTest` `3/3`, `WidgetRuntimeInstrumentationTest` `2/2`), 0 failures, 0 errors, 0 skipped** (`TEST-Medium_Phone_API_37.0(AVD) - 17-_app-.xml`). Note: running against an already-connected `ZA222V2ZQX` updated `app-debug.apk` cleanly (`zombie=false`), while full post-update instrumentation on `ZA222V2ZQX` specifically was not re-triggered separately from the API 37 emulator run.
+- **Instrumentation Tests (`androidTest/`, `connectedDebugAndroidTest`)**: **5/5 PASSED** on `Medium_Phone_API_37.0(AVD) - 17` on the pre-toggle widget build (`WrappizInstrumentedTest` `3/3`, `WidgetRuntimeInstrumentationTest` `2/2`); `WidgetRuntimeInstrumentationTest` was subsequently extended for `ACTION_TOGGLE_TRACKING` + `widget_toggle_pill` and compiled cleanly during the build (`androidTest` re-run on emulator pending next emulator session). Updated `app-debug.apk` installed onto `ZA222V2ZQX` (`motorola_edge_50_fusion`).
 
 | Test Suite | Test Cases | Passed | Failed / Skipped | Notes |
 |---|---|---|---|---|
@@ -26,7 +26,7 @@ Executed after final code and test edits via `.\gradlew.bat testDebugUnitTest li
 | `com.reelwrapped.app.Phase13RegressionTest` | 4 | 4 | 0 / 0 | Dashboard/Home/Inline-dedup/DM-link Reel transitions + false-positive immunity, compact widget formatting (`1.25K`/`125.5K`/`2h 45m`) & 4 layout sizes across all 8 types, Profile display-name DataStore persistence, 3-period Wrapped timeline (`WEEKLY`/`MONTHLY`/`YEARLY`), leap-year Feb 29, adaptive scene omission, 14-theme Skia Canvas renders, MP4 cache invalidation & pruning, lightweight recap notifier |
 | `com.reelwrapped.app.ReelsStateMachineTest` | 1 | 1 | 0 / 0 | Reels entry, home feed/DM/loop filtering, null-root & ViewPager2 recovery, cancelled swipe rejection, delayed swap confirmation |
 | `com.reelwrapped.app.ScrollverseIntroTest` | 5 | 5 | 0 / 0 | 6-scene `32,000 ms` continuous timeline, timestamp boundary scrubbing, Finale CTA visibility threshold (`28,500 ms` / Deck index 5), Reduced-Motion & decoder-error fallback flags, `40/25/20/15%` DNA unity sum, DataStore `hasSeenScrollverseIntro` persistence |
-| `com.reelwrapped.app.TrackingIntegrityAndClassificationTest` | 5 | 5 | 0 / 0 | Generation-isolated `ViewPager2` residue stripping & missing metadata, monotonic active-interval suspension across Comments + backward wall clock safety + `<1s` preservation, `20`/`50`/`100`/`250` rapid-scroll DB & JSON export 1:1 reconciliation, flirt/gym-comedy/background-music/AI-comedy traps & Scroll DNA `"Your Scroll DNA is still taking shape."`, idempotent `appearanceUuid` + `MIGRATION_6_7` & `.bak` upgrade |
+| `com.reelwrapped.app.TrackingIntegrityAndClassificationTest` | 8 | 8 | 0 / 0 | Generation-isolated `ViewPager2` residue stripping & missing metadata, monotonic active-interval suspension across Comments + backward wall clock safety + `<1s` preservation, `20`/`50`/`100`/`250` rapid-scroll DB & JSON export 1:1 reconciliation, flirt/gym-comedy/background-music/AI-comedy traps & Scroll DNA `"Your Scroll DNA is still taking shape."`, idempotent `appearanceUuid` + `MIGRATION_6_7` & `.bak` upgrade, `ViewPager2` fling-settle `+2` prevention, delayed index catch-up dedup, `ReelsEventThrottle` burst suppression |
 | `com.reelwrapped.app.WrappedAnalyticsEngineTest` | 3 | 3 | 0 / 0 | Scroll DNA, Audio Era, category evolution, documented `% of classified` vs `% of all detected`, sparse-metadata `eraTitle = null` honesty |
 | `com.reelwrapped.app.WrappizRegressionSuiteTest` | 9 | 9 | 0 / 0 | Swipes, Room isolation, Scroll Island, ZIP security, `Stop Tracking` `disableSelf()`, XML minimal capabilities, `MIGRATION_4_5` (`4 -> 5`), `userCorrected = true` persistence & `<0.65` creator history exclusion |
 | `com.reelwrapped.app.WrappizThemeEngineTest` | 6 | 6 | 0 / 0 | All 14 themes (`SUNSET_SOCIAL` default), 14 typography profiles + Devanagari, DataStore migration, PNG rendering, state continuity |
@@ -39,11 +39,11 @@ Executed after final code and test edits via `.\gradlew.bat testDebugUnitTest li
 - `WidgetRuntimeInstrumentationTest.roomSnapshotAndConfigStoreVerifyZeroStateLargeCountsStreaksAndRolloverOnDevice`: **PASS** (`0` empty state, `125,450` -> `125.5K` + TalkBack exact `"125,450"`, `29` filtered ads, `3d` streak, `WidgetDateChangeReceiver` `ACTION_DATE_CHANGED`)
 
 ### Android Lint (`lintDebug`)
-- **Result (`2026-12-14`)**: **0 errors, 74 warnings** (`0` lint errors introduced; reduced from `92` via `tools:targetApi="s"` and XML hygiene).
+- **Result (`2026-12-15`)**: **0 errors, 75 warnings** (`0` lint errors introduced).
 
-### Android Build Artifacts Verified (`2026-12-14`)
-- `android/app/build/outputs/apk/debug/app-debug.apk`: **79,313,203 bytes (75.64 MB)** (`sha256: 435ff82ed8f366d15dbec08c9fed47ec62ff6417af19ecea7f77de0109f21e71`)
-- `android/app/build/outputs/apk/release/app-release-unsigned.apk` (R8 minified + resource-shrunk): **12,497,796 bytes (11.92 MB)** (`sha256: 7830e49094fc058e2fb48a03c49a005d3bcd514a4ee7790d94e0231e6b3ee49e`)
+### Android Build Artifacts Verified (`2026-12-15`)
+- `android/app/build/outputs/apk/debug/app-debug.apk`: **78,654,103 bytes (75.01 MB)** (`sha256: cafa06d2a9748c887a282b1f5bc9c919e3fd3669739dff1907c004060974308c`)
+- `android/app/build/outputs/apk/release/app-release-unsigned.apk` (R8 minified + resource-shrunk): **12,499,600 bytes (11.92 MB)** (`sha256: cc1866c271c415d879749a13d5f0798e90995b226030ec162e0cf21ae6e1e511`)
 - `android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk`, `app-debug.aab`, `app-release.aab`: built in prior `2026-12-11` pass (not re-invoked in this `2026-12-14` run).
 
 ---

@@ -106,5 +106,11 @@
             android:maxLines="1"
             android:textSize="9sp" tools:ignore="SmallSp"
             android:visibility="gone" />
+
+        <TextView
+            android:id="@+id/widget_toggle_pill"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:visibility="gone" />
     </LinearLayout>
 </RelativeLayout>

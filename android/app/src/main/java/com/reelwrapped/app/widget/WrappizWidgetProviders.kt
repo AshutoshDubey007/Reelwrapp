@@ -18,10 +18,15 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.reelwrapped.app.data.local.ReelWrappedDatabase
 import com.reelwrapped.app.data.local.TrackingPreferences
+import com.reelwrapped.app.overlay.FloatingCounterService
 import com.reelwrapped.app.tracking.ReelsAccessibilityService
+import com.reelwrapped.app.tracking.TrackingCoordinator
 import com.reelwrapped.app.tracking.TrackingServiceStatus
 import android.content.ComponentName as AndroidComponentName
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
+import android.widget.Toast
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -333,8 +338,44 @@ abstract class BaseWrappizWidgetProvider(
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        if (intent.action == WrappizWidgetRenderer.ACTION_REFRESH_WIDGET) {
-            WidgetRefreshCoordinator.refreshNowAsync(context)
+        when (intent.action) {
+            WrappizWidgetRenderer.ACTION_REFRESH_WIDGET -> {
+                WidgetRefreshCoordinator.refreshNowAsync(context)
+            }
+            WrappizWidgetRenderer.ACTION_TOGGLE_TRACKING -> {
+                val pending: PendingResult? = goAsync()
+                CoroutineScope(Dispatchers.IO).launch {
+                    try {
+                        val appCtx = context.applicationContext
+                        val handled = TrackingCoordinator.stopFromWidget()
+                        if (!handled) {
+                            runCatching {
+                                val prefs = TrackingPreferences(appCtx)
+                                prefs.setUserStoppedTracking(true)
+                                prefs.setTrackingEnabled(false)
+                            }
+                            ReelsAccessibilityService.requestDisableSelf()
+                        }
+                        runCatching { appCtx.stopService(Intent(appCtx, FloatingCounterService::class.java)) }
+                        Handler(Looper.getMainLooper()).post {
+                            runCatching {
+                                Toast.makeText(
+                                    appCtx,
+                                    "WrappiZ tracking & accessibility turned off",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                        WidgetRefreshCoordinator.refreshNow(
+                            context = appCtx,
+                            isAccessibilityConnected = false,
+                            liveStatusOverride = TrackingServiceStatus.STOPPED
+                        )
+                    } finally {
+                        pending?.finish()
+                    }
+                }
+            }
         }
     }
 }

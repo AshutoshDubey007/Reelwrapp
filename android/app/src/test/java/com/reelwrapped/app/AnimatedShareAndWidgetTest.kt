@@ -502,6 +502,53 @@ class AnimatedShareAndWidgetTest {
             )
         ).isEqualTo(WrappizWidgetRenderer.DEST_CATEGORIES)
 
+        // Quick ON/OFF tracking toggle pill shows "Turn Off" when active, "Turn On" when stopped,
+        // and hides cleanly when disabled or on 1x1 micro tiles
+        val activeToggleView = WrappizWidgetRenderer.buildRemoteViews(
+            context,
+            WidgetConfig(appWidgetId = 501, widgetType = WrappizWidgetType.DAILY_COUNTER, showQuickToggle = true),
+            stats,
+            minWidthDp = 160,
+            minHeightDp = 150
+        ).apply(context, null)
+        val activePill = activeToggleView.findViewById<TextView>(R.id.widget_toggle_pill)
+        assertThat(activePill.visibility).isEqualTo(View.VISIBLE)
+        assertThat(activePill.text.toString()).isEqualTo("Turn Off")
+
+        val stoppedToggleView = WrappizWidgetRenderer.buildRemoteViews(
+            context,
+            WidgetConfig(appWidgetId = 502, widgetType = WrappizWidgetType.DAILY_COUNTER, showQuickToggle = true),
+            stats.copy(trackingEnabled = false, trackingStatus = TrackingServiceStatus.STOPPED),
+            minWidthDp = 160,
+            minHeightDp = 150
+        ).apply(context, null)
+        val stoppedPill = stoppedToggleView.findViewById<TextView>(R.id.widget_toggle_pill)
+        assertThat(stoppedPill.visibility).isEqualTo(View.VISIBLE)
+        assertThat(stoppedPill.text.toString()).isEqualTo("Turn On")
+
+        val hiddenToggleView = WrappizWidgetRenderer.buildRemoteViews(
+            context,
+            WidgetConfig(appWidgetId = 503, widgetType = WrappizWidgetType.DAILY_COUNTER, showQuickToggle = false),
+            stats,
+            minWidthDp = 160,
+            minHeightDp = 150
+        ).apply(context, null)
+        assertThat(hiddenToggleView.findViewById<TextView>(R.id.widget_toggle_pill).visibility).isEqualTo(View.GONE)
+
+        val microToggleView = WrappizWidgetRenderer.buildRemoteViews(
+            context,
+            WidgetConfig(appWidgetId = 504, widgetType = WrappizWidgetType.MINIMAL_COUNTER, showQuickToggle = true),
+            stats,
+            minWidthDp = 70,
+            minHeightDp = 65
+        ).apply(context, null)
+        assertThat(microToggleView.findViewById<TextView>(R.id.widget_toggle_pill).visibility).isEqualTo(View.GONE)
+
+        val persistedCfg = WidgetConfig(appWidgetId = 505, showQuickToggle = false)
+        WidgetConfigStore.saveConfig(context, persistedCfg)
+        assertThat(WidgetConfigStore.getConfig(context, 505, WrappizWidgetType.DAILY_COUNTER).showQuickToggle).isFalse()
+        WidgetConfigStore.deleteConfigs(context, intArrayOf(505))
+
         // Privacy mode hides sensitive values cleanly
         val privateRv = WrappizWidgetRenderer.buildRemoteViews(
             context,

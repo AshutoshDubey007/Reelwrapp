@@ -700,6 +700,34 @@ class ReelsStateMachine(
                 (explicitClipsPager && identityKey == null && elapsed >= 550L && (hasUnindexedVerticalSwipe || signal.scrollDeltaY == 0))
             )
 
+        val isRedundantFlingIndexEcho =
+            pagerIndexChanged &&
+                lastAcceptedTransitionAtMs > 0L &&
+                ((elapsed < 900L && identityKey != null && sameOrExpandedReel(lastReelIdentityKey, identityKey)) ||
+                    (elapsed < 260L && !identityChanged))
+
+        if (isRedundantFlingIndexEcho) {
+            pendingScrollAtMs = 0L
+            pendingScrollOldIdentityKey = null
+            lastClipsScrollAttemptAtMs = 0L
+            if (signal.toIndex >= 0) lastPagerIndex = signal.toIndex
+            return StateTransitionResult(
+                state = TrackingState.REEL_ACTIVE,
+                screen = InstagramScreen.INSTAGRAM_REELS,
+                screenConfidence = confidence,
+                isNewReelTransition = false,
+                isRejectedDuplicate = true,
+                isRejectedNonReels = false,
+                sessionStarted = false,
+                sessionEnded = false,
+                previousReelDurationMs = 0L,
+                reason = "Synced delayed ViewPager index without double-counting active Reel",
+                contentType = confirmedContentType,
+                adEvidence = contentEval.evidence,
+                confirmedAppearanceId = confirmedAppearanceId
+            )
+        }
+
         // Count ONLY confirmed ViewPager scroll transitions inside REEL_ACTIVE
         if (pagerIndexChanged || immediateRecycledSwipe) {
             pendingScrollAtMs = 0L
@@ -735,8 +763,14 @@ class ReelsStateMachine(
         }
 
         // Recycled ViewPager emitted from=N to=N while same/throttled Reel metadata is visible:
-        // record pending scroll attempt cleanly without dropping fast subsequent swipes
-        if (isClipsPagerScroll && !suppressPostOverlayJitter && explicitClipsPager) {
+        // record pending scroll attempt ONLY after rapidMinMs cooldown and after initial
+        // metadata bind has completed, so trailing ViewPager2 fling events NEVER trigger a +2 count.
+        if (isClipsPagerScroll &&
+            !suppressPostOverlayJitter &&
+            explicitClipsPager &&
+            !currentReelNeedsIdentityCapture &&
+            elapsed >= rapidMinMs
+        ) {
             lastClipsScrollAttemptAtMs = signal.timestampMs
             if (lastPagerIndex == -1 && signal.toIndex >= 0) {
                 lastPagerIndex = signal.toIndex
@@ -770,8 +804,14 @@ class ReelsStateMachine(
         if (lastPagerIndex == -1 && signal.toIndex >= 0) {
             lastPagerIndex = signal.toIndex
         }
-        // Capture delayed identity of the ALREADY-counted blind/index-jump Reel once, or expand same Reel
-        if (identityKey != null &&
+        // Capture delayed identity of the ALREADY-counted blind/index-jump Reel once, or expand same Reel.
+        // Do NOT clear currentReelNeedsIdentityCapture on early (<1.5s) echoes of the previous Reel's
+        // stale outgoing identity — wait until the new Reel's distinct metadata binds.
+        val isStaleOutgoingEcho = currentReelNeedsIdentityCapture &&
+            lastReelIdentityKey != null &&
+            sameOrExpandedReel(lastReelIdentityKey, identityKey) &&
+            elapsed < 1_500L
+        if (identityKey != null && !isStaleOutgoingEcho &&
             (currentReelNeedsIdentityCapture || lastReelIdentityKey == null || sameOrExpandedReel(lastReelIdentityKey, identityKey))
         ) {
             lastReelIdentityKey = identityKey

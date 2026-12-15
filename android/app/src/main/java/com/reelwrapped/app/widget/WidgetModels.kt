@@ -129,6 +129,7 @@ data class WidgetConfig(
     val showDuration: Boolean = true,
     val showComparison: Boolean = true,
     val showTrackingStatus: Boolean = true,
+    val showQuickToggle: Boolean = true,
     val density: WidgetDensity = WidgetDensity.BALANCED,
     val privacyMode: Boolean = false,
     val illustrationMode: WidgetIllustrationMode = WidgetIllustrationMode.AUTO_FROM_STATS,

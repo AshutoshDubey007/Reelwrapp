@@ -637,6 +637,13 @@ fun WidgetStudioScreen(
                         config = config.copy(showTrackingStatus = it)
                     }
                     WidgetToggleRow(
+                        title = "Show quick tracking ON/OFF button",
+                        subtitle = "Turn off Accessibility permission in 1 tap before opening IRCTC/payment apps, or jump to settings to turn it back on",
+                        checked = config.showQuickToggle
+                    ) {
+                        config = config.copy(showQuickToggle = it)
+                    }
+                    WidgetToggleRow(
                         title = "Privacy mode (hide personal stats)",
                         subtitle = "Masks Reel counts, time & categories on your home screen",
                         checked = config.privacyMode
@@ -972,15 +979,40 @@ private fun LiveWidgetPreviewSurface(
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (footer.isNotBlank() && previewGrid != "2×1") {
-                        Text(
-                            footer,
-                            fontFamily = bodyFont,
-                            fontSize = 10.sp,
-                            color = mutedColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                    if ((footer.isNotBlank() || config.showQuickToggle) && previewGrid != "2×1") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                footer,
+                                fontFamily = bodyFont,
+                                fontSize = 10.sp,
+                                color = mutedColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (config.showQuickToggle) {
+                                val toggleOn = stats.trackingEnabled &&
+                                    stats.trackingStatus != TrackingServiceStatus.STOPPED &&
+                                    stats.trackingStatus != TrackingServiceStatus.WAITING_FOR_ACCESSIBILITY
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = inkColor.copy(alpha = 0.08f)
+                                ) {
+                                    Text(
+                                        if (toggleOn) "Turn Off" else "Turn On",
+                                        fontFamily = bodyFont,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 9.5.sp,
+                                        color = if (toggleOn) primaryColor else inkColor,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }

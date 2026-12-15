@@ -114,10 +114,27 @@
 
             <ImageView
                 android:id="@+id/widget_illustration_end"
-                android:layout_width="40dp"
-                android:layout_height="40dp"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
                 android:importantForAccessibility="no"
                 android:scaleType="fitCenter" />
+
+            <TextView
+                android:id="@+id/widget_toggle_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:background="@drawable/wrappiz_widget_toggle_pill_bg"
+                android:clickable="true"
+                android:contentDescription="@string/cd_toggle_tracking_widget"
+                android:focusable="true"
+                android:maxLines="1"
+                android:paddingHorizontal="7dp"
+                android:paddingVertical="2dp"
+                android:textSize="9.5sp"
+                android:textStyle="bold"
+                tools:ignore="SmallSp"
+                tools:text="Turn Off" />
         </LinearLayout>
     </LinearLayout>
 </RelativeLayout>

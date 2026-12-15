@@ -441,4 +441,196 @@ class TrackingIntegrityAndClassificationTest {
             File(context.filesDir, "backups/${dbName}_pre_v7.bak").delete()
         }
     }
+
+    @Test
+    fun `single swipe with ViewPager2 fling settle and delayed metadata counts once not +2`() = runTest {
+        val prefs = TrackingPreferences(context).apply { setTrackingEnabled(true) }
+        val coordinator = makeCoordinator(prefs)
+        coordinator.startTracking()
+        coordinator.liveStatus.first { it.trackingEnabled && !it.isPaused }
+
+        var monoMs = 1_000L
+        coordinator.monotonicClockProvider = { monoMs }
+
+        val reels = (0..5).map { idx ->
+            reelTree(
+                creator = "creator_$idx",
+                caption = "Real reel #$idx #comedy",
+                hashtags = "#funny",
+                audio = "Audio Track $idx"
+            )
+        }
+
+        // Initial Reel 0
+        coordinator.processSignalSynchronouslyForTest(
+            AccessibilitySignal("com.instagram.android", AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED, 10_000L, toIndex = 0, rootNode = reels[0])
+        )
+        assertThat(coordinator.liveStatus.value.todayReelsCount).isEqualTo(1)
+
+        var ts = 10_000L
+        for (i in 1..5) {
+            // t=0 of swipe: ViewPager2 changes index while outgoing Reel (i-1) is still bound
+            ts += 2_000L
+            monoMs += 2_000L
+            coordinator.processSignalSynchronouslyForTest(
+                AccessibilitySignal(
+                    packageName = "com.instagram.android",
+                    eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                    timestampMs = ts,
+                    sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                    fromIndex = i - 1,
+                    toIndex = i,
+                    rootNode = reels[i - 1]
+                )
+            )
+
+            // Trailing fling deceleration events (from=i, to=i) that previously armed lastClipsScrollAttemptAtMs
+            for (delta in listOf(60L, 140L, 240L)) {
+                coordinator.processSignalSynchronouslyForTest(
+                    AccessibilitySignal(
+                        packageName = "com.instagram.android",
+                        eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                        timestampMs = ts + delta,
+                        sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                        fromIndex = i,
+                        toIndex = i,
+                        rootNode = reels[i - 1]
+                    )
+                )
+            }
+
+            // 320ms after swipe (> minRapidSwipeIntervalMs): Instagram finishes binding new Reel i metadata
+            ts += 320L
+            monoMs += 320L
+            coordinator.processSignalSynchronouslyForTest(
+                AccessibilitySignal(
+                    packageName = "com.instagram.android",
+                    eventType = AccessibilitySignal.EVENT_WINDOW_CONTENT_CHANGED,
+                    timestampMs = ts,
+                    toIndex = i,
+                    rootNode = reels[i]
+                )
+            )
+            assertThat(coordinator.liveStatus.value.todayReelsCount).isEqualTo(i + 1)
+        }
+
+        assertThat(coordinator.liveStatus.value.todayReelsCount).isEqualTo(6)
+    }
+
+    @Test
+    fun `delayed ViewPager2 index catchup after metadata promotion does not double count`() {
+        val sm = com.reelwrapped.app.tracking.ReelsStateMachine()
+        val r0 = reelTree("creator_a", "First video #tech")
+        val r1 = reelTree("creator_b", "Second video #gaming")
+
+        assertThat(
+            sm.onSignal(
+                AccessibilitySignal("com.instagram.android", AccessibilitySignal.EVENT_WINDOW_STATE_CHANGED, 1_000L, toIndex = 0, rootNode = r0)
+            ).isNewReelTransition
+        ).isTrue()
+
+        // Recycled/drag start before ViewPager updates toIndex
+        val dragStart = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                timestampMs = 4_000L,
+                sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                fromIndex = 0,
+                toIndex = 0,
+                rootNode = r0
+            )
+        )
+        assertThat(dragStart.isNewReelTransition).isFalse()
+
+        // Metadata swaps to r1 -> counts once (+1)
+        val metaPromoted = sm.onSignal(
+            AccessibilitySignal("com.instagram.android", AccessibilitySignal.EVENT_WINDOW_CONTENT_CHANGED, 4_280L, rootNode = r1)
+        )
+        assertThat(metaPromoted.isNewReelTransition).isTrue()
+
+        // 80ms later ViewPager finishes snapping and reports toIndex = 1 with r1 still active -> MUST NOT count +2
+        val delayedIndexSnap = sm.onSignal(
+            AccessibilitySignal(
+                packageName = "com.instagram.android",
+                eventType = AccessibilitySignal.EVENT_VIEW_SCROLLED,
+                timestampMs = 4_360L,
+                sourceViewId = "com.instagram.android:id/clips_viewer_view_pager",
+                fromIndex = 0,
+                toIndex = 1,
+                rootNode = r1
+            )
+        )
+        assertThat(delayedIndexSnap.isNewReelTransition).isFalse()
+    }
+
+    @Test
+    fun `ReelsEventThrottle drops mid-scroll floods while keeping index transitions`() {
+        com.reelwrapped.app.tracking.ReelsEventThrottle.reset()
+        // New page index always passes immediately
+        assertThat(
+            com.reelwrapped.app.tracking.ReelsEventThrottle.shouldSkipHotEvent(
+                trackingState = com.reelwrapped.app.tracking.TrackingState.REEL_ACTIVE,
+                isPaused = false,
+                uiInspectorEnabled = false,
+                eventType = android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SCROLLED,
+                fromIndex = 0,
+                toIndex = 1,
+                nowMs = 1_000L
+            )
+        ).isFalse()
+
+        // Same-index fling frames within 260ms are skipped without IPC
+        assertThat(
+            com.reelwrapped.app.tracking.ReelsEventThrottle.shouldSkipHotEvent(
+                trackingState = com.reelwrapped.app.tracking.TrackingState.REEL_ACTIVE,
+                isPaused = false,
+                uiInspectorEnabled = false,
+                eventType = android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SCROLLED,
+                fromIndex = 1,
+                toIndex = 1,
+                nowMs = 1_040L
+            )
+        ).isTrue()
+
+        // Mid-animation content change within 85ms is skipped
+        assertThat(
+            com.reelwrapped.app.tracking.ReelsEventThrottle.shouldSkipHotEvent(
+                trackingState = com.reelwrapped.app.tracking.TrackingState.REEL_ACTIVE,
+                isPaused = false,
+                uiInspectorEnabled = false,
+                eventType = android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                fromIndex = -1,
+                toIndex = -1,
+                nowMs = 1_050L
+            )
+        ).isTrue()
+
+        // Post-settle metadata load passes cleanly
+        assertThat(
+            com.reelwrapped.app.tracking.ReelsEventThrottle.shouldSkipHotEvent(
+                trackingState = com.reelwrapped.app.tracking.TrackingState.REEL_ACTIVE,
+                isPaused = false,
+                uiInspectorEnabled = false,
+                eventType = android.view.accessibility.AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                fromIndex = -1,
+                toIndex = -1,
+                nowMs = 1_250L
+            )
+        ).isFalse()
+
+        // Next page transition passes immediately even right after settle
+        assertThat(
+            com.reelwrapped.app.tracking.ReelsEventThrottle.shouldSkipHotEvent(
+                trackingState = com.reelwrapped.app.tracking.TrackingState.REEL_ACTIVE,
+                isPaused = false,
+                uiInspectorEnabled = false,
+                eventType = android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SCROLLED,
+                fromIndex = 1,
+                toIndex = 2,
+                nowMs = 1_270L
+            )
+        ).isFalse()
+        com.reelwrapped.app.tracking.ReelsEventThrottle.reset()
+    }
 }

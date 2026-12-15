@@ -12,6 +12,7 @@
     </plurals>
     <string name="scroll_island_milestone">★ %1$d</string>
     <string name="cd_refresh_widget">Refresh widget</string>
+    <string name="cd_toggle_tracking_widget">Toggle tracking permission</string>
     <string name="widget_desc_daily_counter">WrappiZ Daily Reel Counter (2×2)</string>
     <string name="widget_desc_scroll_time">WrappiZ Scroll Duration (2×1)</string>
     <string name="widget_desc_daily_overview">WrappiZ Daily Overview (4×1)</string>
