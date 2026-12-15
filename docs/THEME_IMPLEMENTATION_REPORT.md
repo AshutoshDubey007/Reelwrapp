@@ -1,6 +1,6 @@
 # WrappiZ — 14 Customisable UI Themes & Sunset Social Typography Report
 
-**Date**: 2026-12-10  
+**Date**: 2026-12-11 (Updated for Animated Share Studio & 14-Theme Home-Screen Widgets)  
 **Official Default Theme**: `SUNSET_SOCIAL` (`#FFF8F3` cream bg, `#FFDCC8` peach hero, `#E96649` primary accent, `#30201D` dark-brown text, `#B74C35` accent text, `#F8EBCB` Wrapped warm yellow, `#D18D36` Wrapped accent; stays light by default even in Android Dark Mode)  
 **Access Policy**: All 14 visual themes, typography profiles, variants, Scroll Island overrides, and Wrapped export styles are **100% free** with zero subscriptions or logins required.
 
@@ -44,6 +44,8 @@
   - Insights includes period filters, explicit scrolling-duration estimation clarity, daily bar chart, activity trajectory line chart, 28-day consistency calendar heatmap, 24-hour distribution chart, sessions breakdown, and category/creator/audio metadata rankings.
   - Wrapped features 11 adaptive story card types skipping empty categories without fabricating data, lifecycle pause, reduced motion support, card PNG (1080×1350), 9:16 PNG (1080×1920), 9:16 H.264 MP4 (720×1280), and Canvas/MP4 native `.ttf` font rendering with Devanagari support (`RecapShareCardGenerator.kt`, `RecapMp4Generator.kt`).
 - **Scroll Island (`ScrollIslandController.kt`)**: Uses actual bundled `.ttf` fonts via `FontRegistry`, locale-formatted tabular counts, warm `#FFF8F3` cream / `#ECDDD3` border / `#E96649` coral indicator under Sunset Social, while keeping zero effect on background counting, timers, or payment-app safety.
+- **Theme-Aware Animated Sharing Cards (`WrappedMotionRegistry.kt`, `AnimatedShareCardRenderer.kt`, `ShareStudioScreen.kt`, [ANIMATED_SHARING_REPORT.md](ANIMATED_SHARING_REPORT.md))**: Each of the 14 themes has a distinct kinetic personality (expanding sunset circles, electric neon pulse, editorial page turn, brutalist sticker bounce, dot-matrix scan, serene air, Y2K orbit sparkle, Swiss grid slide, aurora wave, pixel steps, liquid chrome sheen, Japanese Zen washi ripple, streetwear slam, fluid gradient blob) shared deterministically across Share Studio Canvas preview, configured PNG cards, and H.264 MP4 stories.
+- **Theme-Aware Home-Screen Widgets & Illustrations (`widget/`, `WidgetStudioScreen.kt`, [WIDGET_IMPLEMENTATION_REPORT.md](WIDGET_IMPLEMENTATION_REPORT.md))**: 8 reconfigurable Android widgets styled dynamically with all 14 themes, custom `.ttf` typography, 17 theme-styled domain illustrations, corner shapes, `30%..100%` opacity, and per-widget Privacy Mode.
 
 ---
 

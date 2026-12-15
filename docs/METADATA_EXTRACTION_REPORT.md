@@ -1,8 +1,8 @@
 # WrappiZ — Passive Accessibility Metadata Extraction Report
 
 **Date**: 2026-12-11  
-**Modules Audited & Updated**: `MetadataExtractor.kt`, `ReelsStateMachine.kt`, `TrackingCoordinator.kt`, `RecognizedReelDao`, `RecognizedReelEntity`  
-**Constraint Compliance**: Strictly passive accessibility node inspection on `com.instagram.android`. Zero auto-clicking (`See more`, comments, or profiles), zero screenshot/MediaProjection usage, zero audio capture, and zero metadata blocking in the Reel counting path.
+**Modules Audited & Updated**: `MetadataExtractor.kt`, `SponsoredContentDetector.kt`, `ReelsStateMachine.kt`, `TrackingCoordinator.kt`, `RecognizedReelDao`, `RecognizedReelEntity`  
+**Constraint Compliance**: Strictly passive accessibility node inspection on `com.instagram.android`. Zero auto-clicking (`See more`, comments, or profiles), zero comment-content storage, zero DM extraction, zero screenshot/MediaProjection usage, zero audio capture, and zero metadata blocking in the Reel counting path.
 
 ---
 
@@ -34,18 +34,16 @@ When Instagram renders a Reel inside `clips_viewer_view_pager` (`com.instagram.a
 | **False audio labels (`0:14 · Follow`)** | Timer/button text occasionally matched `·` splitter heuristics | Added `timeTokenRegex` and explicit `follow` rejection inside audio parser |
 | **Fallback caption bleeding into audio/comments** | Generic text heuristic could accidentally scan comment/audio resource nodes | Excluded nodes with `id.contains("audio")` or `id.contains("comment")` from fallback caption selection |
 | **Delayed metadata enrichment overwriting manual edits** | Delayed `WINDOW_CONTENT_CHANGED` metadata updates could overwrite user category corrections | `RecognizedReelDao` and `TrackingCoordinator` protect `userCorrected == true` rows (`USER_CORRECTED`), while merging `rawHashtags` and recomputing `metadataCoverage` cleanly |
+| **Comment subtree content leakage** | Overlapping comment sheet rows or usernames could be scraped into `caption`/`creator` | Added `flattenNonCommentVisibleNodes()` subtree exclusion in `MetadataExtractor.kt` + strictly gated `MetadataExtractor.extract()` on `INSTAGRAM_REELS && REEL_ACTIVE` |
+| **Sponsored CTA button text polluting descriptions** | CTA button labels (`"Shop now"`, `"Install now"`) appeared in fallback descriptions | Added `ctaNoiseLabels` filtering in `MetadataExtractor.kt` while keeping `SponsoredContentDetector` separate |
 | **Counting latency under delayed/missing metadata** | Waiting for captions/NLP would delay transition confirmation | Counting stays synchronous inside `ReelsStateMachine` + `TrackingCoordinator` Room commit; classification runs asynchronously on a bounded queue (`capacity = 16`, `DROP_OLDEST`) |
 
 ---
 
-## 3. Room Schema Migration (`v4 -> v5`)
+## 3. Room Schema Migrations (`v4 -> v5 -> v6`)
 
-- Added non-destructive `ReelWrappedDatabase.MIGRATION_4_5` (`DatabaseModule` + `WrappizInstrumentedTest` updated):
-  - `metadataCoverage REAL NOT NULL DEFAULT 0.0`
-  - `classifierVersion TEXT NOT NULL DEFAULT 'LEGACY_HISTORICAL'`
-  - `classificationSource TEXT NOT NULL DEFAULT 'LEGACY_HISTORICAL'`
-  - `userCorrected INTEGER NOT NULL DEFAULT 0`
-- All existing historical `RecognizedReelEntity`, `TrackingSessionEntity`, and `DailyStatEntity` rows remain completely intact with zero retroactive category fabrication.
+- **`MIGRATION_4_5`**: `metadataCoverage`, `classifierVersion`, `classificationSource`, `userCorrected` (`LEGACY_HISTORICAL` default for existing rows).
+- **`MIGRATION_5_6`**: Non-destructive columns for ad isolation & uncertainty (`contentType`, `adEvidenceCsv`, `isAdUncertain` on `recognized_reels`; `contentType` on `reel_appearances`; `sponsoredCount`, `sponsoredDurationMs`, `unclassifiedDurationMs` on `daily_stats`), preserving 100% of historical counts cleanly.
 
 ---
 

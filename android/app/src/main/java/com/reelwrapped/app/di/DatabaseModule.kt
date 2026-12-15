@@ -1,7 +1,6 @@
 package com.reelwrapped.app.di
 
 import android.content.Context
-import androidx.room.Room
 import com.reelwrapped.app.data.local.AccessibilityLogDao
 import com.reelwrapped.app.data.local.ConsentRecordDao
 import com.reelwrapped.app.data.local.DailyStatDao
@@ -23,17 +22,8 @@ object DatabaseModule {
 
     @Provides
     @Singleton
-    fun provideDatabase(@ApplicationContext context: Context): ReelWrappedDatabase {
-        return Room.databaseBuilder(
-            context,
-            ReelWrappedDatabase::class.java,
-            "reelwrapped_poc.db"
-        ).addMigrations(
-            ReelWrappedDatabase.MIGRATION_2_3,
-            ReelWrappedDatabase.MIGRATION_3_4,
-            ReelWrappedDatabase.MIGRATION_4_5
-        ).build()
-    }
+    fun provideDatabase(@ApplicationContext context: Context): ReelWrappedDatabase =
+        ReelWrappedDatabase.open(context, "reelwrapped_poc.db")
 
     @Provides fun provideInstagramProfileDao(db: ReelWrappedDatabase): InstagramProfileDao = db.instagramProfileDao()
     @Provides fun provideSessionDao(db: ReelWrappedDatabase): TrackingSessionDao = db.trackingSessionDao()

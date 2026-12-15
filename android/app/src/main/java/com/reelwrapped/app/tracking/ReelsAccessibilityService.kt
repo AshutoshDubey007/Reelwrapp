@@ -38,6 +38,7 @@ class ReelsAccessibilityService : AccessibilityService() {
     private var scrollIsland: ScrollIslandController? = null
     private var screenReceiverRegistered = false
     private var lastContentEventAtMs = 0L
+    private var lastScrollEventAtMs = 0L
     private var lastDebugNodeLogAtMs = 0L
     private var lastOverlayRequestedVisible = false
 
@@ -107,10 +108,14 @@ class ReelsAccessibilityService : AccessibilityService() {
         }
 
         val curState = coordinator.liveStatus.value.trackingState
-        // Throttle high-frequency 2048 content floods so 4096 Reels swipes never queue up behind 320-node IPC walks
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED) {
+            lastScrollEventAtMs = now
+        }
+        // Throttle extreme 2048 burst floods (>13Hz) while never delaying post-scroll metadata loads (280ms grace)
         if (isContentChanged &&
             curState == TrackingState.REEL_ACTIVE &&
-            (now - lastContentEventAtMs) < 320L &&
+            (now - lastContentEventAtMs) < 75L &&
+            (now - lastScrollEventAtMs) > 280L &&
             !coordinator.liveStatus.value.uiInspectorEnabled
         ) {
             return
@@ -127,8 +132,10 @@ class ReelsAccessibilityService : AccessibilityService() {
         val sourceClassName = srcNode?.className?.toString() ?: event.className?.toString()
         val isScrollableSource = srcNode?.isScrollable == true
         val visited = intArrayOf(0)
+        val fastPathDepth = if (curState == TrackingState.REEL_ACTIVE && isContentChanged) 14 else MAX_DEPTH
+        val fastPathNodes = if (curState == TrackingState.REEL_ACTIVE && isContentChanged) 140 else MAX_NODES
         val snapshot = rootInfo?.let {
-            toSnapshot(it, displayBounds.widthPixels, displayBounds.heightPixels, depth = 0, visited = visited)
+            toSnapshot(it, displayBounds.widthPixels, displayBounds.heightPixels, depth = 0, visited = visited, maxDepth = fastPathDepth, maxNodes = fastPathNodes)
         }
 
         if (BuildConfig.DEBUG) {
@@ -170,7 +177,7 @@ class ReelsAccessibilityService : AccessibilityService() {
         overlayWatchdogJob?.cancel()
         overlayWatchdogJob = null
         activeInstanceRef = WeakReference(null)
-        coordinator.setAccessibilityConnected(false)
+        coordinator.onServiceDisconnected(System.currentTimeMillis())
         scrollIsland?.detach(requestedVisible = false)
     }
 
@@ -188,7 +195,7 @@ class ReelsAccessibilityService : AccessibilityService() {
             screenReceiverRegistered = false
         }
         activeInstanceRef = WeakReference(null)
-        coordinator.setAccessibilityConnected(false)
+        coordinator.onServiceDisconnected(System.currentTimeMillis())
         scrollIsland?.detach(requestedVisible = false)
         scrollIsland = null
         mainScope.cancel()
@@ -278,7 +285,9 @@ class ReelsAccessibilityService : AccessibilityService() {
         screenW: Int,
         screenH: Int,
         depth: Int,
-        visited: IntArray
+        visited: IntArray,
+        maxDepth: Int = MAX_DEPTH,
+        maxNodes: Int = MAX_NODES
     ): AccessibilityNodeSnapshot? {
         val rect = Rect()
         node.getBoundsInScreen(rect)
@@ -289,12 +298,19 @@ class ReelsAccessibilityService : AccessibilityService() {
         }
 
         visited[0]++
-        val isFullScreen = rect.width() >= (screenW * 0.85f) && rect.height() >= (screenH * 0.72f)
+        val isFullScreen = rect.width() >= (screenW * 0.80f) && rect.height() >= (screenH * 0.62f)
 
-        val children = if (depth < MAX_DEPTH && visited[0] < MAX_NODES) {
-            (0 until node.childCount).mapNotNull { i ->
-                if (visited[0] >= MAX_NODES) null
-                else node.getChild(i)?.let { toSnapshot(it, screenW, screenH, depth + 1, visited) }
+        val children = if (depth < maxDepth && visited[0] < maxNodes) {
+            // Walk top-most container layers (Fragment stacks / modal overlays) in reverse Z-order
+            // so a foreground Reel Viewer pushed over Home/Explore/Profile is never truncated by MAX_NODES.
+            val indices = if (depth <= 4 && node.childCount in 2..8) {
+                (node.childCount - 1) downTo 0
+            } else {
+                0 until node.childCount
+            }
+            indices.mapNotNull { i ->
+                if (visited[0] >= maxNodes) null
+                else node.getChild(i)?.let { toSnapshot(it, screenW, screenH, depth + 1, visited, maxDepth, maxNodes) }
             }
         } else {
             emptyList()
@@ -348,8 +364,8 @@ class ReelsAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val TAG = "ReelWrappedAcc"
-        private const val MAX_DEPTH = 28
-        private const val MAX_NODES = 320
+        private const val MAX_DEPTH = 30
+        private const val MAX_NODES = 420
         @Volatile
         private var activeInstanceRef: WeakReference<ReelsAccessibilityService> = WeakReference(null)
 

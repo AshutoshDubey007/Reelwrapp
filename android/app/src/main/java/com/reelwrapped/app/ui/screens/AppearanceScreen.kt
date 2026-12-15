@@ -58,7 +58,8 @@ fun AppearanceScreen(
     onSetWrappedExportInherit: (Boolean) -> Unit,
     onSelectWrappedExportTheme: (ThemeId) -> Unit,
     onOpenLivePreview: (ThemeId, PreviewTargetMode) -> Unit,
-    onRestoreDefault: () -> Unit
+    onRestoreDefault: () -> Unit,
+    onOpenWidgetStudio: () -> Unit = {}
 ) {
     val c = WrappizTheme.colors
     val s = WrappizTheme.shapes
@@ -291,6 +292,28 @@ fun AppearanceScreen(
                         ) {
                             Text("Preview Wrapped Export Style", fontWeight = FontWeight.Bold)
                         }
+                    }
+                }
+            }
+            ThemedCard {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "HOME SCREEN WIDGETS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = c.primary
+                    )
+                    Text(
+                        "Customise Android home-screen widgets with any of the 14 themes, custom shapes, privacy mode, and dynamic illustrations.",
+                        fontSize = 13.sp,
+                        color = c.textSecondary
+                    )
+                    Button(
+                        onClick = onOpenWidgetStudio,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(s.buttonCornerDp),
+                        colors = ButtonDefaults.buttonColors(containerColor = c.primary, contentColor = c.onPrimary)
+                    ) {
+                        Text("Open Widget Studio (8 Types · 14 Themes)", fontWeight = FontWeight.Bold)
                     }
                 }
             }

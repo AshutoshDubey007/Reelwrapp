@@ -7,6 +7,31 @@ enum class MatchClassification {
     UNIDENTIFIED
 }
 
+enum class ContentType {
+    ORGANIC_REEL,
+    SPONSORED_AD,
+    NON_REEL_CONTENT,
+    UNKNOWN
+}
+
+enum class InterruptionType {
+    NONE,
+    COMMENTS_OPEN,
+    SHARE_SHEET_OPEN,
+    PROFILE_OPEN,
+    CAPTION_EXPANDED,
+    KEYBOARD_VISIBLE,
+    AUDIO_PAGE_OPEN,
+    SPONSORED_CONTENT,
+    ACCOUNT_SWITCHER_OPEN
+}
+
+data class ContentClassificationResult(
+    val contentType: ContentType,
+    val confidence: Float,
+    val evidence: List<String> = emptyList()
+)
+
 enum class CounterMode {
     FLOATING_PILL,
     NOTIFICATION_ONLY,

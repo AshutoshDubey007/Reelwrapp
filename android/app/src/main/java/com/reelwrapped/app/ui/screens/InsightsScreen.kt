@@ -192,13 +192,39 @@ fun InsightsScreen(
             Spacer(Modifier.height(RWSpacing.sm))
             Text("OBSERVED CONTENT CATEGORIES (METADATA)", style = MaterialTheme.typography.labelSmall, color = c.accentText)
             Spacer(Modifier.height(4.dp))
-            if (recap.totalTransitions > 0) {
+            if (recap.totalTransitions > 0 || recap.sponsoredAppearancesCount > 0) {
+                val adSuffix = if (recap.sponsoredAppearancesCount > 0) {
+                    " · ${recap.sponsoredAppearancesCount} sponsored advertisements encountered separately"
+                } else ""
                 Text(
-                    text = "${recap.totalTransitions} Reel appearances detected. ${recap.classifiedAppearancesCount} classified using available captions and hashtags. ${recap.unclassifiedAppearancesCount} could not be classified.",
+                    text = "${recap.totalTransitions} organic Reel appearances · ${recap.classifiedAppearancesCount} classified (${recap.coverage.genreCoveragePercent}% classification coverage) · ${recap.unclassifiedAppearancesCount} unknown$adSuffix",
                     style = MaterialTheme.typography.bodySmall,
                     color = c.textSecondary
                 )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Scroll DNA: ${recap.reelPersonality}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = c.primary
+                )
                 Spacer(Modifier.height(8.dp))
+                if (recap.sponsoredAppearancesCount > 0) {
+                    ThemedCard {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("SPONSORED ADVERTISEMENT FILTER (SEPARATE)", style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
+                            val freqText = if (recap.reelsBetweenAdsAverage > 0) {
+                                " · ~1 ad per ${recap.reelsBetweenAdsAverage} organic Reels"
+                            } else ""
+                            Text(
+                                text = "You encountered ${recap.sponsoredAppearancesCount} sponsored advertisements (~${recap.sponsoredDurationMinutes} min est. exposure$freqText). Sponsored ads are excluded from organic counts, categories, creators, and audio rankings.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = c.textSecondary
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
             }
             val breakdown = recap.topCategoriesBreakdown
             val validGenres = topGenres.filter { it.name != "UNKNOWN" }

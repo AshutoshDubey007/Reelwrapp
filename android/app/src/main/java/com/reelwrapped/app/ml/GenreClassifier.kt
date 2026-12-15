@@ -39,21 +39,22 @@ object GenreClassifier {
     private val weightedLexicon: Map<GenreCategory, List<KeywordRule>> = mapOf(
         GenreCategory.COMEDY to s(
             "comedy", "funny", "skit", "joke", "jokes", "standup", "parody", "prank",
-            "humour", "humor", "spoof", "satire", "improv", "emoji_laugh",
+            "humour", "humor", "spoof", "satire", "improv", "emoji_laugh", "kamedi", "mazak",
             "hasna", "mazaak", "chutkula", "hasi", "कॉमेडी", "हंसी", "मजाक", "चुटकुला", "हंसीमजाक"
-        ) + w("laugh", "relatable", "mom", "dad", "barber", "bhai", "friend"),
+        ) + w("laugh", "relatable", "mom", "dad", "barber", "bhai", "friend", "gharwale", "bhaiya"),
 
         GenreCategory.MEMES to s(
             "meme", "memes", "shitpost", "dank", "moyemoye", "bakchodi", "memepage",
             "workmemes", "desimemes", "collegememes", "relatablememes", "मीम", "मीम्स"
-        ) + w("pov", "literally", "salary", "traffic", "relatable"),
+        ) + w("pov", "literally", "salary", "traffic", "relatable", "template"),
 
         GenreCategory.FITNESS to s(
             "workout", "gym", "fitness", "hypertrophy", "squat", "squats", "deadlift",
             "calisthenics", "bodybuilding", "biceps", "bicep", "powerlifting", "strengthtraining",
             "barbell", "dumbbell", "pullups", "pushups", "plank", "cardio", "protein", "whey",
-            "yoga", "kasrat", "vyayam", "जिम", "वर्कआउट", "फिटनेस", "कसरत", "व्यायाम", "योग"
-        ) + w("leg", "chest", "back", "shoulder", "abs", "mobility", "diet", "steps"),
+            "yoga", "kasrat", "vyayam", "जिम", "वर्कआउट", "फिटनेस", "कसरत", "व्यायाम", "योग",
+            "legday", "fatloss", "gymlife"
+        ) + w("leg", "chest", "back", "shoulder", "abs", "mobility", "diet", "steps", "reps"),
 
         GenreCategory.SPORTS to s(
             "olympics", "badminton", "nba", "basketball", "ufc", "mma", "f1", "formula",
@@ -117,14 +118,15 @@ object GenreClassifier {
 
         GenreCategory.TRAVEL to s(
             "travel", "itinerary", "vacation", "wanderlust", "passport", "visa",
-            "backpacking", "trek", "trekking", "gokarna", "spiti", "kyoto", "manali",
+            "backpacking", "trek", "trekking", "gokarna", "spiti", "kyoto", "manali", "ladakh", "rishikesh", "udaipur",
             "safar", "ghumna", "pahad", "यात्रा", "सफर", "घूमना", "पर्यटन"
         ) + w("trip", "flight", "hotel", "beach", "mountains", "highway", "lake"),
 
         GenreCategory.FOOD to s(
             "recipe", "cooking", "food", "foodie", "chef", "baking", "bake", "pasta",
             "dessert", "pizza", "sourdough", "biryani", "dosa", "paneer", "espresso",
-            "chai", "maggi", "kimchi", "khana", "rasoi", "खाना", "रेसिपी", "चाय", "बिरयानी", "रसोई", "मिठाई"
+            "chai", "maggi", "kimchi", "khana", "rasoi", "tiffin", "nashta", "momos",
+            "खाना", "रेसिपी", "चाय", "बिरयानी", "रसोई", "मिठाई"
         ) + w("coffee", "cafe", "cheese", "garlic", "cake", "dish", "brunch"),
 
         GenreCategory.FASHION to s(
@@ -241,9 +243,19 @@ object GenreClassifier {
             audioArtist = metadata.audioArtist,
             descriptions = metadata.accessibleDescriptions
         )
+        val creatorText = metadata.creatorUsername
+            ?.replace('_', ' ')
+            ?.replace('.', ' ')
+            ?.let { TextNormalizer.tokenizeCleanText(it).joinToString(" ") }
+            .orEmpty()
 
-        val keywordScores = scoreKeywords(norm)
-        val semanticScores = SemanticTextClassifier.score(norm.combinedCleanText)
+        val keywordScores = scoreKeywords(norm, creatorText)
+        // Background audio titles alone should not drive semantic MUSIC bias
+        val semanticInputText = listOf(norm.normalizedCaptionText, norm.normalizedHashtagText)
+            .filter { it.isNotBlank() }
+            .joinToString(" ")
+            .ifBlank { norm.combinedCleanText }
+        val semanticScores = SemanticTextClassifier.score(semanticInputText)
 
         val combinedScores = mutableMapOf<GenreCategory, Float>()
         val matchedSignals = mutableMapOf<GenreCategory, MutableList<String>>()
@@ -251,7 +263,11 @@ object GenreClassifier {
         for (cat in GenreCategory.entries) {
             if (cat == GenreCategory.UNKNOWN) continue
             val kw = keywordScores[cat]?.score ?: 0f
-            val sem = semanticScores[cat] ?: 0f
+            val semRaw = semanticScores[cat] ?: 0f
+            // Guard: never let background trending audio classify an unrelated Reel as MUSIC
+            val sem = if (cat == GenreCategory.MUSIC && kw == 0f && norm.normalizedCaptionText.isBlank() && norm.normalizedHashtagText.isBlank()) {
+                0f
+            } else semRaw
             val semanticBoost = if (sem >= MIN_SEMANTIC_SOLO_SCORE || kw > 0f) sem * 3.4f else 0f
             val total = kw + semanticBoost
             if (total > 0f) {
@@ -262,7 +278,50 @@ object GenreClassifier {
             }
         }
 
-        // Disambiguation guards for cross-domain technical tutorials & news
+        // Disambiguation & negative context guards
+        val rawLower = norm.combinedCleanText
+        val hasHumorIntent = (combinedScores[GenreCategory.COMEDY] ?: 0f) >= 0.9f ||
+            (combinedScores[GenreCategory.MEMES] ?: 0f) >= 0.9f ||
+            rawLower.contains("emoji_laugh") ||
+            rawLower.contains("prank") ||
+            rawLower.contains("skit") ||
+            rawLower.contains("parody") ||
+            rawLower.contains("funny")
+
+        // Trap 1: Flirting / figurative metaphors must not trigger Animals
+        val hasFlirtCue = rawLower.contains("flirt") || rawLower.contains("crush") ||
+            rawLower.contains("rizz") || rawLower.contains("butterflies") ||
+            rawLower.contains("catwalk") || rawLower.contains("puppy eyes") ||
+            rawLower.contains("like a fox") || rawLower.contains("youre a beast") ||
+            rawLower.contains("you are a beast")
+        val hasLiteralPetAnchor = rawLower.contains("pet") || rawLower.contains("wildlife") ||
+            rawLower.contains("retriever") || rawLower.contains("labrador") ||
+            rawLower.contains("adopt") || rawLower.contains("rescue")
+        if (hasFlirtCue && !hasLiteralPetAnchor) {
+            combinedScores[GenreCategory.ANIMALS]?.let { combinedScores[GenreCategory.ANIMALS] = it * 0.15f }
+        }
+
+        // Trap 2: Comedy with a gym reference must stay Comedy rather than auto-becoming Fitness
+        val hasStructuredWorkoutCue = rawLower.contains("workout") || rawLower.contains("hypertrophy") ||
+            rawLower.contains("squat") || rawLower.contains("deadlift") || rawLower.contains("pushups") ||
+            rawLower.contains("pullups") || rawLower.contains("barbell") || rawLower.contains("dumbbell") ||
+            rawLower.contains("protein") || rawLower.contains("calisthenics")
+        if (hasHumorIntent && !hasStructuredWorkoutCue) {
+            combinedScores[GenreCategory.FITNESS]?.let { combinedScores[GenreCategory.FITNESS] = it * 0.35f }
+        }
+
+        // Trap 3: AI-generated comedy / funny AI parody must stay Comedy/Memes unless genuine ML/technical cues exist
+        val hasTechnicalAiCue = rawLower.contains("llm") || rawLower.contains("neural") ||
+            rawLower.contains("transformer") || rawLower.contains("pytorch") || rawLower.contains("rag") ||
+            rawLower.contains("embeddings") || rawLower.contains("quantization") || rawLower.contains("benchmark") ||
+            rawLower.contains("machine learning") || rawLower.contains("deep learning") ||
+            rawLower.contains("ollama") || rawLower.contains("lora")
+        if (hasHumorIntent && !hasTechnicalAiCue) {
+            combinedScores[GenreCategory.ARTIFICIAL_INTELLIGENCE]?.let {
+                combinedScores[GenreCategory.ARTIFICIAL_INTELLIGENCE] = it * 0.25f
+            }
+        }
+
         val progScore = combinedScores[GenreCategory.PROGRAMMING] ?: 0f
         val aiScore = combinedScores[GenreCategory.ARTIFICIAL_INTELLIGENCE] ?: 0f
         if (progScore >= 1.5f || aiScore >= 1.5f) {
@@ -368,7 +427,10 @@ object GenreClassifier {
 
     private data class KeywordHit(val score: Float, val terms: List<String>)
 
-    private fun scoreKeywords(norm: TextNormalizer.NormalizedMetadata): Map<GenreCategory, KeywordHit> {
+    private fun scoreKeywords(
+        norm: TextNormalizer.NormalizedMetadata,
+        creatorText: String = ""
+    ): Map<GenreCategory, KeywordHit> {
         val out = mutableMapOf<GenreCategory, KeywordHit>()
         for ((cat, rules) in compiledWeightedMap) {
             var score = 0f
@@ -383,8 +445,16 @@ object GenreClassifier {
                     score += rule.weight
                     termMatched = true
                 }
-                if (norm.normalizedAudioDescText.isNotEmpty() && rule.regex.containsMatchIn(norm.normalizedAudioDescText)) {
+                // Background music ticker text must never auto-classify an unrelated Reel as MUSIC
+                if (cat != GenreCategory.MUSIC &&
+                    norm.normalizedAudioDescText.isNotEmpty() &&
+                    rule.regex.containsMatchIn(norm.normalizedAudioDescText)
+                ) {
                     score += rule.weight * 0.75f
+                    termMatched = true
+                }
+                if (creatorText.isNotEmpty() && rule.weight >= 1.2f && rule.regex.containsMatchIn(creatorText)) {
+                    score += rule.weight * 0.42f
                     termMatched = true
                 }
                 if (termMatched) hits.add(rule.label)

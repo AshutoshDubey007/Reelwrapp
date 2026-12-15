@@ -68,7 +68,8 @@ fun HomeScreen(
     onOpenOnboarding: () -> Unit,
     onOpenThemePicker: () -> Unit,
     onOpenWrapped: () -> Unit,
-    onOpenProfile: () -> Unit
+    onOpenProfile: () -> Unit,
+    onOpenWidgetStudio: () -> Unit = {}
 ) {
     val haptic = LocalHapticFeedback.current
     val accessibilityOk = status.accessibilityConnected || status.accessibilityEnabledInSettings
@@ -319,6 +320,43 @@ fun HomeScreen(
                     Switch(
                         checked = status.floatingCounterEnabled,
                         onCheckedChange = onSetFloatingCounter
+                    )
+                }
+            }
+        }
+
+        // Contextual Home Screen Widget Studio entry
+        item {
+            ThemedCard(onClick = onOpenWidgetStudio) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f).padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Home Screen Widgets",
+                            fontFamily = ty.titleFontFamily,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = c.textPrimary
+                        )
+                        Text(
+                            text = "Add custom 14-theme counter, timer, weekly & Scroll DNA widgets",
+                            fontFamily = ty.bodyFontFamily,
+                            fontSize = 12.sp,
+                            color = c.textSecondary
+                        )
+                    }
+                    Text(
+                        text = "Widget Studio →",
+                        fontFamily = ty.buttonFontFamily,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = c.primary
                     )
                 }
             }

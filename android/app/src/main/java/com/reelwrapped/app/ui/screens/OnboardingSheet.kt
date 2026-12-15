@@ -69,7 +69,7 @@ fun OnboardingContent(
             statusText = if (status.googleAuthSignedIn) "Signed in" else "Offline ready",
             ok = status.googleAuthSignedIn
         )
-        if (!status.googleAuthSignedIn && status.supabaseUrl.startsWith("https://")) {
+        if (!status.googleAuthSignedIn && status.cloudBackupConfigured) {
             OutlinedButton(
                 onClick = onSignInWithGoogle,
                 modifier = Modifier.fillMaxWidth().height(42.dp),

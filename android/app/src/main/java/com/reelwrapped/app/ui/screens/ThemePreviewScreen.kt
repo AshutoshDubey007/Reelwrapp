@@ -229,7 +229,7 @@ fun ThemePreviewScreen(
                         2 -> Column(modifier = Modifier.fillMaxWidth()) {
                             ThemedCard(elevated = true) {
                                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text("WRAPPED · ${WrappedPeriod.ALL_TIME.label.uppercase()}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = c.primary)
+                                    Text("WRAPPED · ${WrappedPeriod.MONTHLY.label.uppercase()}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = c.primary)
                                     Text(
                                         text = "${previewRecap.totalTransitions} Reels",
                                         fontSize = 36.sp,

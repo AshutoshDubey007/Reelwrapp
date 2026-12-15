@@ -43,18 +43,12 @@ class CloudSyncWorker(
             return Result.success()
         }
 
-        val db = androidx.room.Room.databaseBuilder(
-            applicationContext,
-            ReelWrappedDatabase::class.java,
-            "reelwrapped_poc.db"
-        ).addMigrations(
-            ReelWrappedDatabase.MIGRATION_2_3,
-            ReelWrappedDatabase.MIGRATION_3_4
-        ).build()
+        val db = ReelWrappedDatabase.open(applicationContext, "reelwrapped_poc.db")
 
         return try {
             val profiles = db.instagramProfileDao().getActiveProfiles()
-            val reels = db.recognizedReelDao().getRecentReels()
+            // Sync only non-sponsored Reels into organic recognized_reels summaries; ads never pollute organic Wrapped
+            val reels = db.recognizedReelDao().getRecentReels().filter { it.contentType != "SPONSORED_AD" }
             val dailyStats = db.dailyStatDao().observeRecentDays().first()
 
             if (backendUrl.isNotBlank()) {
@@ -128,6 +122,7 @@ class CloudSyncWorker(
                 if (profileCode !in 200..299) return resultForHttpCode(profileCode)
             }
 
+            com.reelwrapped.app.widget.WidgetRefreshCoordinator.scheduleRefresh(applicationContext, coalesceMs = 500L)
             Result.success()
         } catch (_: Throwable) {
             Result.retry()

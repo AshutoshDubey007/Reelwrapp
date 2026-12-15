@@ -208,7 +208,7 @@ fun LinkProfileContent(
                     text = when {
                         metaOAuthBusy -> "Connecting to Meta..."
                         metaConfigured -> "Connect with Meta Unified Login"
-                        else -> "Configure Supabase URL in Profile First"
+                        else -> "Cloud Login Unavailable in Offline Build"
                     },
                     fontWeight = FontWeight.Bold
                 )

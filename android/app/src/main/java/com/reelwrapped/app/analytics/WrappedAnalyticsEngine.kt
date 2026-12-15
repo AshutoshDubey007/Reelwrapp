@@ -11,9 +11,9 @@ import java.time.YearMonth
 import java.time.ZoneId
 
 enum class WrappedPeriod(val label: String) {
+    WEEKLY("Weekly"),
     MONTHLY("Monthly"),
-    ANNUAL("Annual"),
-    ALL_TIME("All Time")
+    YEARLY("Yearly")
 }
 
 data class ScrollDnaSummary(
@@ -43,7 +43,9 @@ data class CategoryShareStat(
     val displayLabel: String,
     val appearances: Int,
     val percentOfClassified: Int,
-    val percentOfAllDetected: Int
+    val percentOfAllDetected: Int,
+    val estimatedDurationMs: Long = 0L,
+    val durationPercent: Int = 0
 )
 
 data class WrappedRecapSummary(
@@ -74,7 +76,11 @@ data class WrappedRecapSummary(
     val unclassifiedAppearancesCount: Int = 0,
     val topCategoriesBreakdown: List<CategoryShareStat> = emptyList(),
     val eraTitle: String? = null,
-    val sparseMetadataNotice: String? = null
+    val sparseMetadataNotice: String? = null,
+    val sponsoredAppearancesCount: Int = 0,
+    val sponsoredDurationMinutes: Int = 0,
+    val unclassifiedDurationMinutes: Int = 0,
+    val reelsBetweenAdsAverage: Int = 0
 )
 
 /**
@@ -91,11 +97,25 @@ object WrappedAnalyticsEngine {
         zoneId: ZoneId = ZoneId.systemDefault(),
         now: LocalDate = LocalDate.now(zoneId)
     ): Triple<List<RecognizedReelEntity>, List<TrackingSessionEntity>, List<DailyStatEntity>> {
-        if (period == WrappedPeriod.ALL_TIME) return Triple(reels, sessions, dailyStats)
+        if (period == WrappedPeriod.WEEKLY) {
+            val weekStart = now.minusDays(6)
+            val startIso = weekStart.toString()
+            val endIso = now.toString()
+            val fDays = dailyStats.filter { it.dateIso in startIso..endIso }
+            val fReels = reels.filter { r ->
+                val d = Instant.ofEpochMilli(r.lastSeenMs).atZone(zoneId).toLocalDate()
+                !d.isBefore(weekStart) && !d.isAfter(now)
+            }
+            val fSessions = sessions.filter { s ->
+                val d = Instant.ofEpochMilli(s.startedAtMs).atZone(zoneId).toLocalDate()
+                !d.isBefore(weekStart) && !d.isAfter(now)
+            }
+            return Triple(fReels, fSessions, fDays)
+        }
         val prefix = when (period) {
             WrappedPeriod.MONTHLY -> YearMonth.from(now).toString() // YYYY-MM
-            WrappedPeriod.ANNUAL -> Year.from(now).toString() // YYYY
-            WrappedPeriod.ALL_TIME -> ""
+            WrappedPeriod.YEARLY -> Year.from(now).toString() // YYYY
+            WrappedPeriod.WEEKLY -> ""
         }
         val fDays = dailyStats.filter { it.dateIso.startsWith(prefix) }
         val fReels = reels.filter { r ->
@@ -114,30 +134,52 @@ object WrappedAnalyticsEngine {
         zoneId: ZoneId = ZoneId.systemDefault(),
         accountLabel: String? = null
     ): WrappedRecapSummary {
-        val totalTransitions = dailyStats.sumOf { it.totalTransitions }
-            .takeIf { it > 0 } ?: reels.sumOf { it.appearanceCount }
-        val uniqueCount = reels.size
-        val repeated = reels.sumOf { (it.appearanceCount - 1).coerceAtLeast(0) }
-        val totalDurationMs = dailyStats.sumOf { it.totalDurationMs }
-            .takeIf { it > 0L } ?: reels.sumOf { it.totalVisibleDurationMs }
+        val organicReels = reels.filter { it.contentType != "SPONSORED_AD" }
+        val sponsoredReels = reels.filter { it.contentType == "SPONSORED_AD" }
 
-        val topCreator = reels
+        val totalTransitions = dailyStats.sumOf { it.totalTransitions }
+            .takeIf { it > 0 } ?: organicReels.sumOf { it.appearanceCount }
+        val uniqueCount = organicReels.size
+        val repeated = organicReels.sumOf { (it.appearanceCount - 1).coerceAtLeast(0) }
+        val totalDurationMs = dailyStats.sumOf { it.totalDurationMs }
+            .takeIf { it > 0L } ?: organicReels.sumOf { it.totalVisibleDurationMs }
+
+        val sponsoredAppearancesCount = dailyStats.sumOf { it.sponsoredCount }
+            .coerceAtLeast(sponsoredReels.sumOf { it.appearanceCount })
+        val sponsoredDurationMs = dailyStats.sumOf { it.sponsoredDurationMs }
+            .takeIf { it > 0L } ?: sponsoredReels.sumOf { it.totalVisibleDurationMs }
+        val sponsoredDurationMinutes = (sponsoredDurationMs / 60000L).toInt()
+        val unclassifiedDurationMinutes = (dailyStats.sumOf { it.unclassifiedDurationMs } / 60000L).toInt()
+        val reelsBetweenAdsAverage = if (sponsoredAppearancesCount > 0 && totalTransitions > 0) {
+            (totalTransitions / sponsoredAppearancesCount).coerceAtLeast(1)
+        } else 0
+
+        val topCreator = organicReels
             .filter { !it.creatorUsername.isNullOrBlank() }
             .groupBy { it.creatorUsername!! }
             .maxByOrNull { (_, list) -> list.sumOf { it.appearanceCount } }
             ?.key
 
-        val knownGenres = reels
+        val knownGenres = organicReels
             .filter { it.primaryGenre != "UNKNOWN" }
             .groupBy { it.primaryGenre }
             .mapValues { (_, list) -> list.sumOf { it.appearanceCount } }
+        val knownGenreDurations = organicReels
+            .filter { it.primaryGenre != "UNKNOWN" }
+            .groupBy { it.primaryGenre }
+            .mapValues { (_, list) -> list.sumOf { it.totalVisibleDurationMs } }
+        val classifiedDurationTotalMs = knownGenreDurations.values.sum()
         val topGenre = knownGenres.maxByOrNull { it.value }?.key
-        val allAppearancesDenom = totalTransitions.coerceAtLeast(reels.sumOf { it.appearanceCount })
+        val allAppearancesDenom = totalTransitions.coerceAtLeast(organicReels.sumOf { it.appearanceCount })
         val classifiedAppearances = knownGenres.values.sum().coerceAtMost(allAppearancesDenom)
         val unclassifiedAppearances = (allAppearancesDenom - classifiedAppearances).coerceAtLeast(0)
+        val classificationCoveragePercent = if (allAppearancesDenom > 0) {
+            ((classifiedAppearances * 100f) / allAppearancesDenom).toInt().coerceIn(0, 100)
+        } else 0
         val topCategoriesBreakdown = knownGenres.entries
             .sortedByDescending { it.value }
             .map { (key, appearances) ->
+                val durMs = knownGenreDurations[key] ?: 0L
                 CategoryShareStat(
                     categoryKey = key,
                     displayLabel = GenreCategory.fromStorageKey(key).displayName,
@@ -147,33 +189,39 @@ object WrappedAnalyticsEngine {
                     } else 0,
                     percentOfAllDetected = if (allAppearancesDenom > 0) {
                         ((appearances * 100f) / allAppearancesDenom).toInt().coerceIn(0, 100)
+                    } else 0,
+                    estimatedDurationMs = durMs,
+                    durationPercent = if (classifiedDurationTotalMs > 0L) {
+                        ((durMs * 100f) / classifiedDurationTotalMs).toInt().coerceIn(0, 100)
                     } else 0
                 )
             }
 
-        // Coverage metrics
-        val creatorCov = if (uniqueCount > 0) (reels.count { !it.creatorUsername.isNullOrBlank() } * 100) / uniqueCount else 0
-        val captionCov = if (uniqueCount > 0) (reels.count { !it.captionSnippet.isNullOrBlank() } * 100) / uniqueCount else 0
-        val audioCov = if (uniqueCount > 0) (reels.count { !it.audioLabel.isNullOrBlank() } * 100) / uniqueCount else 0
-        val genreCov = if (uniqueCount > 0) (reels.count { it.primaryGenre != "UNKNOWN" } * 100) / uniqueCount else 0
-        val coverage = MetadataCoverageSummary(creatorCov, captionCov, audioCov, genreCov)
+        // Coverage metrics (organic only; ads excluded)
+        val creatorCov = if (uniqueCount > 0) (organicReels.count { !it.creatorUsername.isNullOrBlank() } * 100) / uniqueCount else 0
+        val captionCov = if (uniqueCount > 0) (organicReels.count { !it.captionSnippet.isNullOrBlank() } * 100) / uniqueCount else 0
+        val audioCov = if (uniqueCount > 0) (organicReels.count { !it.audioLabel.isNullOrBlank() } * 100) / uniqueCount else 0
+        val coverage = MetadataCoverageSummary(creatorCov, captionCov, audioCov, classificationCoveragePercent)
         val topGenreAppearances = topGenre?.let { knownGenres[it] } ?: 0
-        val hasReliableGenreEvidence = topGenre != null && topGenreAppearances >= 3 && (genreCov >= 25 || classifiedAppearances >= 5)
+        val hasReliableGenreEvidence = topGenre != null &&
+            topGenreAppearances >= 4 &&
+            classifiedAppearances >= 5 &&
+            classificationCoveragePercent >= 35
         val eraTitle = if (hasReliableGenreEvidence) {
             "Your ${GenreCategory.fromStorageKey(topGenre!!).displayName} Era"
         } else null
         val sparseMetadataNotice = when {
             allAppearancesDenom == 0 -> null
-            classifiedAppearances == 0 -> "No Reel metadata exposed enough signal to classify out of $allAppearancesDenom detected appearances."
-            classifiedAppearances < 3 -> "Only $classifiedAppearances of $allAppearancesDenom Reel appearances had enough caption/hashtag metadata to classify reliably."
-            genreCov < 35 -> "Categories reflect $classifiedAppearances classified appearances (${genreCov}% metadata coverage across $uniqueCount unique records)."
+            classifiedAppearances == 0 -> "No Reel metadata exposed enough signal to classify out of $allAppearancesDenom detected organic appearances."
+            classifiedAppearances < 5 || classificationCoveragePercent < 35 ->
+                "Your Scroll DNA is still taking shape ($classificationCoveragePercent% classification coverage across $allAppearancesDenom Reels)."
             else -> null
         }
 
         // Scroll DNA
         val hourCounts = mutableMapOf<Int, Int>()
         val dayCounts = mutableMapOf<String, Int>()
-        for (r in reels) {
+        for (r in organicReels) {
             val zdt = Instant.ofEpochMilli(r.lastSeenMs).atZone(zoneId)
             hourCounts[zdt.hour] = (hourCounts[zdt.hour] ?: 0) + r.appearanceCount
             val dayName = zdt.dayOfWeek.name.lowercase().replaceFirstChar { it.uppercase() }
@@ -202,7 +250,7 @@ object WrappedAnalyticsEngine {
         )
 
         // Audio Era
-        val audioReels = reels.filter { !it.audioLabel.isNullOrBlank() }
+        val audioReels = organicReels.filter { !it.audioLabel.isNullOrBlank() }
         val originalCount = audioReels.count { it.isOriginalAudio }
         val originalPct = if (audioReels.isNotEmpty()) (originalCount * 100) / audioReels.size else 0
         val topAudio = audioReels
@@ -217,13 +265,15 @@ object WrappedAnalyticsEngine {
 
         val personality = derivePersonality(
             totalTransitions = totalTransitions,
+            classifiedAppearances = classifiedAppearances,
+            classificationCoveragePercent = classificationCoveragePercent,
             reliableTopGenre = if (hasReliableGenreEvidence) GenreCategory.fromStorageKey(topGenre!!).displayName else null,
             peakHour = peakHour,
             repeatRate = repeatRate,
-            uniqueCreators = reels.mapNotNull { it.creatorUsername }.distinct().size
+            uniqueCreators = organicReels.mapNotNull { it.creatorUsername }.distinct().size
         )
 
-        val evolutionNote = computeAlgorithmEvolution(reels)
+        val evolutionNote = computeAlgorithmEvolution(organicReels)
 
         val sortedDates = dailyStats.filter { it.totalTransitions > 0 }.map { it.dateIso }.distinct().sorted()
         val activeDaysCount = sortedDates.size
@@ -270,7 +320,7 @@ object WrappedAnalyticsEngine {
             ?.takeIf { it.value > 0 }
             ?.let { "${it.key} (${it.value} Reels)" }
 
-        val hallOfFame = reels
+        val hallOfFame = organicReels
             .filter { it.appearanceCount > 1 && (!it.creatorUsername.isNullOrBlank() || !it.audioLabel.isNullOrBlank()) }
             .maxByOrNull { it.appearanceCount }
             ?.let { top ->
@@ -311,18 +361,26 @@ object WrappedAnalyticsEngine {
             unclassifiedAppearancesCount = unclassifiedAppearances,
             topCategoriesBreakdown = topCategoriesBreakdown,
             eraTitle = eraTitle,
-            sparseMetadataNotice = sparseMetadataNotice
+            sparseMetadataNotice = sparseMetadataNotice,
+            sponsoredAppearancesCount = sponsoredAppearancesCount,
+            sponsoredDurationMinutes = sponsoredDurationMinutes,
+            unclassifiedDurationMinutes = unclassifiedDurationMinutes,
+            reelsBetweenAdsAverage = reelsBetweenAdsAverage
         )
     }
 
     private fun derivePersonality(
         totalTransitions: Int,
+        classifiedAppearances: Int,
+        classificationCoveragePercent: Int,
         reliableTopGenre: String?,
         peakHour: Int?,
         repeatRate: Int,
         uniqueCreators: Int
     ): String {
-        if (totalTransitions < 5) return "Calibrating (track more Reels)"
+        if (totalTransitions < 8 || classifiedAppearances < 5 || classificationCoveragePercent < 35) {
+            return "Your Scroll DNA is still taking shape."
+        }
         val timeTag = when {
             peakHour == null -> ""
             peakHour >= 22 || peakHour <= 4 -> "Night-Owl "

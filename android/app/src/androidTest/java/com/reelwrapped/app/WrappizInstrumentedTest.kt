@@ -51,13 +51,9 @@ class WrappizInstrumentedTest {
         )
         helper.writableDatabase.close()
 
-        // Upgrade through MIGRATION_2_3, MIGRATION_3_4, and MIGRATION_4_5
+        // Upgrade through MIGRATION_2_3..MIGRATION_6_7
         val upgraded = Room.databaseBuilder(context, ReelWrappedDatabase::class.java, dbName)
-            .addMigrations(
-                ReelWrappedDatabase.MIGRATION_2_3,
-                ReelWrappedDatabase.MIGRATION_3_4,
-                ReelWrappedDatabase.MIGRATION_4_5
-            )
+            .addMigrations(*ReelWrappedDatabase.ALL_MIGRATIONS)
             .build()
         try {
             runTest {

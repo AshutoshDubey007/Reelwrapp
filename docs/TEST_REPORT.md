@@ -1,54 +1,59 @@
 # Test Report — WrappiZ (ReelWrapped)
 
-**Last Verified**: 2026-12-11  
-**Scope**: 5-Layer Hybrid On-Device Classification (`2.0-hybrid`), Metadata Extraction (`\p{M}` Devanagari fix), Room `v5` Migration, Bounded Async Lifecycle, Scroll DNA Insights & Wrapped Honesty
+**Last Verified**: 2026-12-14  
+**Scope**: Responsive 10-Provider Home-Screen Widget Redesign (`1×1`..`4×3`, `OPTION_APPWIDGET_SIZES`, `WidgetBackgroundStyle`, `WidgetDateChangeReceiver`), Tracking Integrity & Count Reconciliation (`MIGRATION_6_7` + `appearanceUuid`), Generation-Isolated Metadata, Monotonic Active-Interval Timing, Classifier Ambiguity Guards & Scroll DNA Thresholds
 
-## 1. Android Automated Unit Tests, Instrumentation Build, Lint & Release Builds
+## 1. Android Automated Unit Tests, Instrumentation Suite, Lint & Release Builds
 
-Executed after final code and test edits via `.\gradlew.bat testDebugUnitTest assembleDebug assembleDebugAndroidTest bundleDebug assembleRelease bundleRelease lintDebug --no-daemon` (Microsoft OpenJDK `21.0.13.1+2`, Gradle `8.13`, AGP `8.9.1`, `compileSdk 36`, `targetSdk 36`, `minSdk 29`):
-- **Result**: `BUILD SUCCESSFUL` in `2m 55s` (`158 actionable tasks: 20 executed, 138 up-to-date`)
-- **Unit Tests (`testDebugUnitTest`)**: **31/31 test cases passed across 11 suites, 0 failures, 0 errors, 0 skipped.**
-- **Classification Benchmark (`ClassificationBenchmarkTest`)**: Evaluated across **704** held-out EN/HI/Hinglish examples (`27` categories): **`97.16%` acceptable accuracy**, **`0.9768` Macro F1**, **`100.0%` `UNKNOWN` specificity (`0` generic-viral FP)**, **`89.77%` coverage**, **`0.68 ms/Reel`**.
-- **Instrumentation Tests (`androidTest/`, `connectedDebugAndroidTest`)**: **3/3 test methods PASSED** on physical `motorola edge 50 fusion - 16` in an earlier session (`0` failures, `0` errors, `0` skipped); re-running `connectedDebugAndroidTest` on the latest `66,466,629`-byte build (`Room v5` migration) is **PENDING ADB reconnection** (`adb devices -l` empty).
+Executed after final code and test edits via `.\gradlew.bat testDebugUnitTest lintDebug assembleDebug assembleRelease --no-daemon` (JDK `21.0.13.1+2`, Gradle `8.13`, AGP `8.9.1`, `compileSdk 36`, `targetSdk 36`, `minSdk 29`):
+- **Result (`testDebugUnitTest lintDebug assembleDebug assembleRelease`)**: `BUILD SUCCESSFUL` in `4m 58s`, **0 compiler errors**.
+- **Unit Tests (`testDebugUnitTest`)**: **62/62 test cases passed across 17 suites, 0 failures, 0 errors, 0 skipped.**
+- **Classification Benchmark (`ClassificationBenchmarkTest`)**: Evaluated across **704** held-out EN/HI/Hinglish examples (`27` categories): **`97.16%` acceptable accuracy**, **`0.9768` Macro F1**, **`0.9844` Macro Precision**, **`100.0%` `UNKNOWN` specificity (`0` generic-viral FP)**, **`89.77%` coverage**, **`1.19 ms/Reel`**.
+- **Instrumentation Tests (`androidTest/`, `connectedDebugAndroidTest` on `Medium_Phone_API_37.0(AVD) - 17`)**: **5/5 test methods PASSED (`WrappizInstrumentedTest` `3/3`, `WidgetRuntimeInstrumentationTest` `2/2`), 0 failures, 0 errors, 0 skipped** (`TEST-Medium_Phone_API_37.0(AVD) - 17-_app-.xml`). Note: running against an already-connected `ZA222V2ZQX` updated `app-debug.apk` cleanly (`zombie=false`), while full post-update instrumentation on `ZA222V2ZQX` specifically was not re-triggered separately from the API 37 emulator run.
 
 | Test Suite | Test Cases | Passed | Failed / Skipped | Notes |
 |---|---|---|---|---|
 | `com.reelwrapped.app.AccountAttributionTest` | 4 | 4 | 0 / 0 | Legacy state transition & creator-handle exclusion coverage |
+| `com.reelwrapped.app.AnimatedShareAndWidgetTest` | 6 | 6 | 0 / 0 | Native Skia rendering across 14 themes × 3 aspects, Hindi/zero/huge counts, `pruneOldExports`, MP4 `CancellationException`, independent `WidgetConfigStore`, 17 dynamic theme illustrations, 8 widget `RemoteViews`, privacy mode & deep links |
 | `com.reelwrapped.app.auth.MetaUnifiedLoginTest` | 2 | 2 | 0 / 0 | Meta OAuth retirement, Google OAuth URL construction, JWT `sub` extraction, Google account ownership conflict detection |
 | `com.reelwrapped.app.AutonomousTrackingPolicyTest` | 1 | 1 | 0 / 0 | `floatingCounterEnabled` default `false`, `shouldShowScrollIsland` gating |
 | `com.reelwrapped.app.ClassificationBenchmarkTest` | 1 | 1 | 0 / 0 | 704-item EN/HI/Hinglish ablation benchmark (`Layer A+B` `0.9683` F1, `Layer C` `0.6106` F1, `Full Hybrid` `0.9768` F1) + Section 5 checks |
+| `com.reelwrapped.app.FullscreenIntroAndWrappedTest` | 2 | 2 | 0 / 0 | `InstallIntroStore` (`noBackupFilesDir` + `firstInstallTime` fresh install, restart, auth independence, APK update migration, backup restore guard, uninstall/reinstall, clear data), clean `FINAL_CARD` without technical/creator leaks across 3 periods × 14 themes |
 | `com.reelwrapped.app.GenreClassifierTest` | 2 | 2 | 0 / 0 | EN/HI/Hinglish + Hindi `#फिटनेस`, all 7 mandatory Section 5 examples, CamelCase/glued `#WorkoutRoutine #machinlearning`, creator history override & assist |
 | `com.reelwrapped.app.MetadataExtractorTest` | 2 | 2 | 0 / 0 | NBSP `@username`, middle-dot audio, `... more` cleanup, `0:14 · Follow` audio rejection, Hindi hashtag `#फिटनेस` `\p{M}`, coverage `0.8f` |
 | `com.reelwrapped.app.MetadataFingerprintEngineTest` | 1 | 1 | 0 / 0 | Distinguishes `EXACT_REEL_ID_MATCH`, `PROBABLE_METADATA_MATCH`, collision avoidance, and `UNIDENTIFIED` |
+| `com.reelwrapped.app.P0ReelAccuracyAndAdMatrixTest` | 8 | 8 | 0 / 0 | All Section 19 comment/share/caption/Reel A-B-A/ad sequences, paid partnership vs inserted ad separation, end-to-end `TrackingCoordinator` delayed-ad idempotent reconciliation (`2 -> 1`), Room `MIGRATION_5_6`, and `WrappedAnalyticsEngine` ad exclusion |
+| `com.reelwrapped.app.Phase13RegressionTest` | 4 | 4 | 0 / 0 | Dashboard/Home/Inline-dedup/DM-link Reel transitions + false-positive immunity, compact widget formatting (`1.25K`/`125.5K`/`2h 45m`) & 4 layout sizes across all 8 types, Profile display-name DataStore persistence, 3-period Wrapped timeline (`WEEKLY`/`MONTHLY`/`YEARLY`), leap-year Feb 29, adaptive scene omission, 14-theme Skia Canvas renders, MP4 cache invalidation & pruning, lightweight recap notifier |
 | `com.reelwrapped.app.ReelsStateMachineTest` | 1 | 1 | 0 / 0 | Reels entry, home feed/DM/loop filtering, null-root & ViewPager2 recovery, cancelled swipe rejection, delayed swap confirmation |
-| `com.reelwrapped.app.WrappedAnalyticsEngineTest` | 2 | 2 | 0 / 0 | Scroll DNA, Audio Era, category evolution, documented `% of classified` vs `% of all detected`, sparse-metadata `eraTitle = null` honesty |
+| `com.reelwrapped.app.ScrollverseIntroTest` | 5 | 5 | 0 / 0 | 6-scene `32,000 ms` continuous timeline, timestamp boundary scrubbing, Finale CTA visibility threshold (`28,500 ms` / Deck index 5), Reduced-Motion & decoder-error fallback flags, `40/25/20/15%` DNA unity sum, DataStore `hasSeenScrollverseIntro` persistence |
+| `com.reelwrapped.app.TrackingIntegrityAndClassificationTest` | 5 | 5 | 0 / 0 | Generation-isolated `ViewPager2` residue stripping & missing metadata, monotonic active-interval suspension across Comments + backward wall clock safety + `<1s` preservation, `20`/`50`/`100`/`250` rapid-scroll DB & JSON export 1:1 reconciliation, flirt/gym-comedy/background-music/AI-comedy traps & Scroll DNA `"Your Scroll DNA is still taking shape."`, idempotent `appearanceUuid` + `MIGRATION_6_7` & `.bak` upgrade |
+| `com.reelwrapped.app.WrappedAnalyticsEngineTest` | 3 | 3 | 0 / 0 | Scroll DNA, Audio Era, category evolution, documented `% of classified` vs `% of all detected`, sparse-metadata `eraTitle = null` honesty |
 | `com.reelwrapped.app.WrappizRegressionSuiteTest` | 9 | 9 | 0 / 0 | Swipes, Room isolation, Scroll Island, ZIP security, `Stop Tracking` `disableSelf()`, XML minimal capabilities, `MIGRATION_4_5` (`4 -> 5`), `userCorrected = true` persistence & `<0.65` creator history exclusion |
 | `com.reelwrapped.app.WrappizThemeEngineTest` | 6 | 6 | 0 / 0 | All 14 themes (`SUNSET_SOCIAL` default), 14 typography profiles + Devanagari, DataStore migration, PNG rendering, state continuity |
 
-### Android Instrumentation APK (`WrappizInstrumentedTest` — Compiled for latest build; prior hardware pass on `motorola edge 50 fusion - 16`)
-- `databaseMigrationsPreserveLegacyRecordsAsUnassigned`: **Compiled (`MIGRATION_4_5` registered); physical re-run PENDING ADB**
-- `stateMachineFiltersHomeFeedAndCountsReelsOnAndroidRuntime`: **Compiled; prior hardware PASS**
-- `themeRegistryAndPreferencesWorkAcrossAllFourteenThemes`: **Compiled; prior hardware PASS**
+### Android Instrumentation APK (`connectedDebugAndroidTest` — `5/5` Passed on `Medium_Phone_API_37.0(AVD) - 17`)
+- `WrappizInstrumentedTest.databaseMigrationsPreserveLegacyRecordsAsUnassigned`: **PASS**
+- `WrappizInstrumentedTest.stateMachineFiltersHomeFeedAndCountsReelsOnAndroidRuntime`: **PASS**
+- `WrappizInstrumentedTest.themeRegistryAndPreferencesWorkAcrossAllFourteenThemes`: **PASS**
+- `WidgetRuntimeInstrumentationTest.allTenWidgetProvidersRegisteredAndInflateAcrossSixSizesOnDevice`: **PASS** (`10` providers × `6` sizes × `6` background styles + `SizeF` mapping)
+- `WidgetRuntimeInstrumentationTest.roomSnapshotAndConfigStoreVerifyZeroStateLargeCountsStreaksAndRolloverOnDevice`: **PASS** (`0` empty state, `125,450` -> `125.5K` + TalkBack exact `"125,450"`, `29` filtered ads, `3d` streak, `WidgetDateChangeReceiver` `ACTION_DATE_CHANGED`)
 
 ### Android Lint (`lintDebug`)
-- **Result**: **0 errors, 45 warnings** (`GradleDependency` 42, `AndroidGradlePluginVersion` 3).
+- **Result (`2026-12-14`)**: **0 errors, 74 warnings** (`0` lint errors introduced; reduced from `92` via `tools:targetApi="s"` and XML hygiene).
 
-### Android Build Artifacts Verified
-- `android/app/build/outputs/apk/debug/app-debug.apk`: **66,466,629 bytes (63.39 MB)** (`sha256: db0369a557591a9374764e2720457073bede8cb3a49f2066c27919413b85154d`)
-- `android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk`: **4,052,723 bytes (3.86 MB)** (`sha256: c9d90989ebd466bb85180430e0d5860ba93142e6cc9e864516b2a61e0794729c`)
-- `android/app/build/outputs/bundle/debug/app-debug.aab`: **19,398,799 bytes (18.50 MB)** (`sha256: 8feb9607bf0e1a700308ea14d816940e71e4c4bf63c5f6d838a950c0855cd4d9`)
-- `android/app/build/outputs/apk/release/app-release-unsigned.apk` (R8 minified + resource-shrunk): **6,460,608 bytes (6.16 MB)** (`sha256: b79bc5d6560b61b597ba468a93c0e2eb8cab8c159ed4b1468094be9543064ec6`)
-- `android/app/build/outputs/bundle/release/app-release.aab` (R8 minified + resource-shrunk): **7,350,034 bytes (7.01 MB)** (`sha256: 7d5cd8e74274746a1f47b4e0aa05e216c56e7949698f0d6908c941cd92b253f1`)
-  *(Verified `49/49` `.ttf` fonts retained, `0` debug `"decision screen="` strings & `0` forbidden APIs in release `classes*.dex`; unsigned because `KEYSTORE_PATH` et al. are unset.)*
+### Android Build Artifacts Verified (`2026-12-14`)
+- `android/app/build/outputs/apk/debug/app-debug.apk`: **79,313,203 bytes (75.64 MB)** (`sha256: 435ff82ed8f366d15dbec08c9fed47ec62ff6417af19ecea7f77de0109f21e71`)
+- `android/app/build/outputs/apk/release/app-release-unsigned.apk` (R8 minified + resource-shrunk): **12,497,796 bytes (11.92 MB)** (`sha256: 7830e49094fc058e2fb48a03c49a005d3bcd514a4ee7790d94e0231e6b3ee49e`)
+- `android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk`, `app-debug.aab`, `app-release.aab`: built in prior `2026-12-11` pass (not re-invoked in this `2026-12-14` run).
 
 ---
 
-## 2. Backend Checks (`backend/`, unchanged in Android classification phase; last run 2026-12-10)
+## 2. Backend Checks (`backend/`, re-verified 2026-12-11)
 
 - **Build & Unit Tests** (`npm.cmd run build; npm.cmd test`):
   - `tsc`: exited `0`.
-  - `node --test dist/tests/*.test.js`: **11/11 passed, 0 failed, 0 skipped** (`1,746.01 ms`), including Sunset Social & 14-theme allowlist/fallback validation.
-- **Dependency Security Audit** (`npm.cmd audit --json`): **0 vulnerabilities**.
+  - `node --test dist/tests/*.test.js`: **12/12 passed, 0 failed, 0 skipped** (`326.95 ms`), including optional `contentType` validation and `SPONSORED_AD` exclusion in `aggregateRecapFromRecords`.
+- **Dependency Security Audit** (`2026-12-11` prior `npm.cmd audit --json`, unchanged): **0 vulnerabilities**.
 
 ---
 

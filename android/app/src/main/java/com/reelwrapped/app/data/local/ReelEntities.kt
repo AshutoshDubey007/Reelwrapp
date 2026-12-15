@@ -1,6 +1,7 @@
 package com.reelwrapped.app.data.local
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "instagram_profiles")
@@ -54,13 +55,22 @@ data class RecognizedReelEntity(
     val classifierVersion: String = "1.0-legacy",
     val classificationSource: String = "KEYWORD_AND_SEMANTIC",
     val userCorrected: Boolean = false,
+    val contentType: String = "ORGANIC_REEL",
+    val adEvidenceCsv: String = "",
+    val isAdUncertain: Boolean = false,
+    val transitionGenerationId: Long = 0L,
+    val metadataCompleteness: String = "LEGACY_UNSCORED",
+    val reelDetectionConfidence: Float = 0f,
     val appearanceCount: Int = 1,
     val totalVisibleDurationMs: Long = 0L,
     val firstSeenMs: Long,
     val lastSeenMs: Long
 )
 
-@Entity(tableName = "reel_appearances")
+@Entity(
+    tableName = "reel_appearances",
+    indices = [Index(value = ["appearanceUuid"], unique = true)]
+)
 data class ReelAppearanceEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val sessionId: Long,
@@ -68,7 +78,15 @@ data class ReelAppearanceEntity(
     val profileId: String? = null,
     val appearedAtMs: Long,
     val visibleDurationMs: Long,
-    val matchClassification: String
+    val matchClassification: String,
+    val contentType: String = "ORGANIC_REEL",
+    val appearanceUuid: String? = null,
+    val transitionGenerationId: Long = 0L,
+    val monotonicDurationMs: Long = 0L,
+    val dateIso: String = "",
+    val contentFingerprint: String = "",
+    val isFinalized: Boolean = false,
+    val metadataCompleteness: String = "LEGACY_UNSCORED"
 )
 
 @Entity(tableName = "daily_stats")
@@ -81,6 +99,9 @@ data class DailyStatEntity(
     val repeatedAppearances: Int = 0,
     val totalDurationMs: Long = 0L,
     val trackingGapsCount: Int = 0,
+    val sponsoredCount: Int = 0,
+    val sponsoredDurationMs: Long = 0L,
+    val unclassifiedDurationMs: Long = 0L,
     val dataQualityFlag: String = "VERIFIED_LIVE"
 ) {
     companion object {

@@ -73,7 +73,9 @@ data class PersistedTrackingPrefs(
     val wrappedExportThemeId: String = "SUNSET_SOCIAL",
     val hasCompletedThemeOnboarding: Boolean = false,
     val hasExplicitThemeSelection: Boolean = false,
-    val themeUpdatedAtMs: Long = 0L
+    val themeUpdatedAtMs: Long = 0L,
+    val hasSeenScrollverseIntro: Boolean = false,
+    val userDisplayName: String = ""
 )
 
 @Singleton
@@ -116,6 +118,8 @@ class TrackingPreferences @Inject constructor(
         val THEME_ONBOARDING_COMPLETED = booleanPreferencesKey("theme_onboarding_completed")
         val EXPLICIT_THEME_SELECTED = booleanPreferencesKey("explicit_theme_selected")
         val THEME_UPDATED_AT_MS = longPreferencesKey("theme_updated_at_ms")
+        val HAS_SEEN_SCROLLVERSE_INTRO = booleanPreferencesKey("has_seen_scrollverse_intro")
+        val USER_DISPLAY_NAME = stringPreferencesKey("user_display_name")
     }
 
     val prefsFlow: Flow<PersistedTrackingPrefs> = context.trackingDataStore.data.map { prefs ->
@@ -168,7 +172,9 @@ class TrackingPreferences @Inject constructor(
             hasCompletedThemeOnboarding = prefs[Keys.THEME_ONBOARDING_COMPLETED] ?: false,
             hasExplicitThemeSelection = (prefs[Keys.EXPLICIT_THEME_SELECTED] == true) ||
                 !prefs[Keys.APP_THEME_ID].isNullOrBlank(),
-            themeUpdatedAtMs = prefs[Keys.THEME_UPDATED_AT_MS] ?: 0L
+            themeUpdatedAtMs = prefs[Keys.THEME_UPDATED_AT_MS] ?: 0L,
+            hasSeenScrollverseIntro = prefs[Keys.HAS_SEEN_SCROLLVERSE_INTRO] ?: false,
+            userDisplayName = prefs[Keys.USER_DISPLAY_NAME].orEmpty()
         )
     }
 
@@ -332,6 +338,18 @@ class TrackingPreferences @Inject constructor(
     suspend fun setThemeOnboardingCompleted(completed: Boolean) {
         context.trackingDataStore.edit {
             it[Keys.THEME_ONBOARDING_COMPLETED] = completed
+        }
+    }
+
+    suspend fun setHasSeenScrollverseIntro(seen: Boolean) {
+        context.trackingDataStore.edit {
+            it[Keys.HAS_SEEN_SCROLLVERSE_INTRO] = seen
+        }
+    }
+
+    suspend fun setUserDisplayName(name: String) {
+        context.trackingDataStore.edit {
+            it[Keys.USER_DISPLAY_NAME] = name.trim().take(40)
         }
     }
 

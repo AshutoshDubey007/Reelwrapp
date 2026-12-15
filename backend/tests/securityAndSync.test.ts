@@ -177,3 +177,47 @@ test("AppearancePreferencesSchema validates 14-theme sync payloads, Sunset Socia
   });
   assert.equal(syncWithAppearance.success, true);
 });
+
+test("aggregateRecapFromRecords excludes SPONSORED_AD records from organic counts, genres, and creators", () => {
+  const summary = aggregateRecapFromRecords(
+    [
+      {
+        profileId: null,
+        dataQualityFlag: "VERIFIED_LIVE",
+        contentFingerprint: "org-1",
+        creatorUsername: "coach_max",
+        isOriginalAudio: false,
+        detectedLanguage: "EN",
+        primaryGenre: "FITNESS",
+        detectionConfidence: 0.9,
+        matchClassification: "NEWLY_DETECTED",
+        contentType: "ORGANIC_REEL",
+        appearanceCount: 5,
+        totalVisibleDurationMs: 60000,
+        firstSeenMs: 1700000000000,
+        lastSeenMs: 1700000060000,
+      },
+      {
+        profileId: null,
+        dataQualityFlag: "VERIFIED_LIVE",
+        contentFingerprint: "ad-1",
+        creatorUsername: "ad_brand",
+        isOriginalAudio: false,
+        detectedLanguage: "EN",
+        primaryGenre: "FASHION",
+        detectionConfidence: 0.9,
+        matchClassification: "UNIDENTIFIED",
+        contentType: "SPONSORED_AD",
+        appearanceCount: 3,
+        totalVisibleDurationMs: 30000,
+        firstSeenMs: 1700000100000,
+        lastSeenMs: 1700000130000,
+      },
+    ],
+    []
+  );
+  assert.equal(summary.totalTransitions, 5);
+  assert.equal(summary.uniqueMetadataRecords, 1);
+  assert.deepEqual(summary.topCreators.map((c) => c.name), ["coach_max"]);
+  assert.deepEqual(summary.topGenres.map((g) => g.name), ["FITNESS"]);
+});

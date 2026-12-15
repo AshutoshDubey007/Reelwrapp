@@ -11,4 +11,29 @@
         <item quantity="other">%1$d Reels today · %2$s session</item>
     </plurals>
     <string name="scroll_island_milestone">★ %1$d</string>
+    <string name="cd_refresh_widget">Refresh widget</string>
+    <string name="widget_desc_daily_counter">WrappiZ Daily Reel Counter (2×2)</string>
+    <string name="widget_desc_scroll_time">WrappiZ Scroll Duration (2×1)</string>
+    <string name="widget_desc_daily_overview">WrappiZ Daily Overview (4×1)</string>
+    <string name="widget_desc_weekly_activity">WrappiZ Weekly Activity (4×2)</string>
+    <string name="widget_desc_scroll_dna">WrappiZ Scroll DNA (2×2)</string>
+    <string name="widget_desc_monthly_wrapped">WrappiZ Monthly Wrapped (4×2)</string>
+    <string name="widget_desc_minimal_counter">WrappiZ Minimal Counter (1×1 · Scalable)</string>
+    <string name="widget_desc_ad_exposure">WrappiZ Ad Filter Counter (2×2)</string>
+    <string name="widget_desc_daily_streak">WrappiZ Scrolling Streak (2×2)</string>
+    <string name="widget_desc_quick_insights">WrappiZ Quick Insights (4×3)</string>
+    <string name="widget_preview_eyebrow_reels">REELS TODAY</string>
+    <string name="widget_preview_eyebrow_time">SCROLL DURATION</string>
+    <string name="widget_preview_eyebrow_overview">TODAY\'S OVERVIEW</string>
+    <string name="widget_preview_eyebrow_weekly">WEEKLY RHYTHM</string>
+    <string name="widget_preview_eyebrow_insights">QUICK INSIGHTS</string>
+    <string name="widget_preview_eyebrow_minimal">REELS</string>
+    <string name="widget_preview_count">124</string>
+    <string name="widget_preview_duration">52m</string>
+    <string name="widget_preview_weekly_total">859</string>
+    <string name="widget_preview_sub_daily">52m · +14% vs yest</string>
+    <string name="widget_preview_sub_time">4 sessions · 124 Reels</string>
+    <string name="widget_preview_sub_weekly">Last 7 days · Peak Thu</string>
+    <string name="widget_preview_sub_insights">Comedy 42% · 7d streak</string>
+    <string name="widget_preview_status">● Standby</string>
 </resources>

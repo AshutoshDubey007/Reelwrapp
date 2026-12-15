@@ -49,6 +49,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
                         )
                     }
                 }
+                com.reelwrapped.app.widget.WidgetRefreshCoordinator.refreshNowAsync(context)
             } catch (_: Throwable) {
             } finally {
                 pendingResult.finish()

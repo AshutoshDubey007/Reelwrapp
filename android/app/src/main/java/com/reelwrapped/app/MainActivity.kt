@@ -56,20 +56,26 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.reelwrapped.app.analytics.DataExportHelper
-import com.reelwrapped.app.analytics.RecapMp4Generator
-import com.reelwrapped.app.analytics.RecapShareCardGenerator
+import com.reelwrapped.app.analytics.RecapNotificationHelper
+import com.reelwrapped.app.analytics.WrappedSnapshot
 import com.reelwrapped.app.domain.model.CounterMode
 import com.reelwrapped.app.overlay.FloatingCounterService
 import com.reelwrapped.app.ui.MainViewModel
 import com.reelwrapped.app.ui.screens.AppearanceScreen
+import com.reelwrapped.app.ui.screens.CinematicIntroScreen
+import com.reelwrapped.app.ui.screens.FullScreenWrappedPlayer
 import com.reelwrapped.app.ui.screens.HomeScreen
 import com.reelwrapped.app.ui.screens.InsightsScreen
 import com.reelwrapped.app.ui.screens.OnboardingContent
 import com.reelwrapped.app.ui.screens.PreviewTargetMode
 import com.reelwrapped.app.ui.screens.ProfileScreen
+import com.reelwrapped.app.ui.screens.ScrollversePalette
 import com.reelwrapped.app.ui.screens.ThemePreviewScreen
 import com.reelwrapped.app.ui.screens.ThemeSelectionScreen
-import com.reelwrapped.app.ui.screens.WrappedScreen
+import com.reelwrapped.app.ui.screens.WidgetStudioScreen
+import com.reelwrapped.app.ui.screens.WrappedLandingScreen
+import com.reelwrapped.app.widget.WidgetStatsSnapshot
+import com.reelwrapped.app.widget.WrappizWidgetRenderer
 import com.reelwrapped.app.ui.theme.NavigationStyle
 import com.reelwrapped.app.ui.theme.ThemeId
 import com.reelwrapped.app.ui.theme.ThemeVariant
@@ -85,17 +91,22 @@ private data class ThemePreviewRequest(
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
     private val pendingOAuthUri = kotlinx.coroutines.flow.MutableStateFlow<android.net.Uri?>(null)
+    private val pendingWidgetDest = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         pendingOAuthUri.value = intent?.data
+        pendingWidgetDest.value = intent?.getStringExtra(WrappizWidgetRenderer.EXTRA_WIDGET_DESTINATION)
         setContent {
             val incomingUri by pendingOAuthUri.collectAsState()
+            val incomingWidgetDest by pendingWidgetDest.collectAsState()
             WrappizRootApp(
                 activity = this,
                 incomingOAuthUri = incomingUri,
-                onConsumeOAuthUri = { pendingOAuthUri.value = null }
+                onConsumeOAuthUri = { pendingOAuthUri.value = null },
+                incomingWidgetDestination = incomingWidgetDest,
+                onConsumeWidgetDestination = { pendingWidgetDest.value = null }
             )
         }
     }
@@ -104,6 +115,9 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         intent.data?.let { pendingOAuthUri.value = it }
+        intent.getStringExtra(WrappizWidgetRenderer.EXTRA_WIDGET_DESTINATION)?.let {
+            pendingWidgetDest.value = it
+        }
     }
 }
 
@@ -113,6 +127,8 @@ fun WrappizRootApp(
     activity: ComponentActivity,
     incomingOAuthUri: android.net.Uri? = null,
     onConsumeOAuthUri: () -> Unit = {},
+    incomingWidgetDestination: String? = null,
+    onConsumeWidgetDestination: () -> Unit = {},
     viewModel: MainViewModel = hiltViewModel()
 ) {
     val status by viewModel.liveStatus.collectAsState()
@@ -127,20 +143,28 @@ fun WrappizRootApp(
         val c = WrappizTheme.colors
         val isDark = WrappizTheme.isDark
 
-        SideEffect {
-            val bgArgb = c.background.toArgb()
-            val surfaceArgb = c.surface.toArgb()
-            activity.enableEdgeToEdge(
-                statusBarStyle = if (isDark) SystemBarStyle.dark(bgArgb) else SystemBarStyle.light(bgArgb, bgArgb),
-                navigationBarStyle = if (isDark) SystemBarStyle.dark(surfaceArgb) else SystemBarStyle.light(surfaceArgb, surfaceArgb)
-            )
-        }
-
         var selectedTab by rememberSaveable { mutableIntStateOf(0) }
         var showOnboarding by remember { mutableStateOf(false) }
         var showAppearanceScreen by rememberSaveable { mutableStateOf(false) }
         var showThemePickerOnboarding by rememberSaveable { mutableStateOf(false) }
+        var forceReplayScrollverse by rememberSaveable { mutableStateOf(false) }
+        var showWidgetStudio by rememberSaveable { mutableStateOf(false) }
         var previewRequest by remember { mutableStateOf<ThemePreviewRequest?>(null) }
+        var activeWrappedSnapshot by remember { mutableStateOf<WrappedSnapshot?>(null) }
+
+        val showIntroRoute = forceReplayScrollverse || (status.hasLoadedInitialPrefs && !status.hasSeenScrollverseIntro)
+        val isFullScreenImmersiveRoute = showIntroRoute || activeWrappedSnapshot != null || previewRequest != null
+
+        SideEffect {
+            if (!isFullScreenImmersiveRoute) {
+                val bgArgb = c.background.toArgb()
+                val surfaceArgb = c.surface.toArgb()
+                activity.enableEdgeToEdge(
+                    statusBarStyle = if (isDark) SystemBarStyle.dark(bgArgb) else SystemBarStyle.light(bgArgb, bgArgb),
+                    navigationBarStyle = if (isDark) SystemBarStyle.dark(surfaceArgb) else SystemBarStyle.light(surfaceArgb, surfaceArgb)
+                )
+            }
+        }
 
         val context = LocalContext.current
         val lifecycleOwner = LocalLifecycleOwner.current
@@ -151,17 +175,20 @@ fun WrappizRootApp(
         val dailyStats by viewModel.activeProfileDailyStats.collectAsState()
         val sessions by viewModel.activeProfileSessions.collectAsState()
         val recentReels by viewModel.recentReels.collectAsState()
+        val allAppearances by viewModel.allAppearances.collectAsState()
         val topCreators by viewModel.topCreators.collectAsState()
         val topAudio by viewModel.topAudio.collectAsState()
         val topGenres by viewModel.topGenres.collectAsState()
-        val logs by viewModel.accessibilityLogs.collectAsState()
         val recap by viewModel.wrappedRecap.collectAsState()
         val homeRecap by viewModel.activeProfileRecap.collectAsState()
 
-        val resolvedExportThemeId = if (status.wrappedExportInheritTheme) {
-            activeThemeId
-        } else {
-            ThemeId.fromKey(status.wrappedExportThemeId)
+        val lifetimeReelsCount = dailyStats.sumOf { it.totalTransitions }
+        val lifetimeDurationMinutes = (dailyStats.sumOf { it.totalDurationMs } / 60000L).toInt()
+
+        androidx.compose.runtime.LaunchedEffect(dailyStats) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                RecapNotificationHelper.checkAndNotifyIfDue(context, dailyStats)
+            }
         }
 
         val importPickerLauncher = rememberLauncherForActivityResult(
@@ -176,6 +203,35 @@ fun WrappizRootApp(
             if (incomingOAuthUri != null) {
                 viewModel.handleIncomingOAuthUri(incomingOAuthUri)
                 onConsumeOAuthUri()
+            }
+        }
+
+        androidx.compose.runtime.LaunchedEffect(incomingWidgetDestination) {
+            when (incomingWidgetDestination) {
+                WrappizWidgetRenderer.DEST_HOME -> {
+                    selectedTab = 0
+                    showAppearanceScreen = false
+                    showWidgetStudio = false
+                }
+                WrappizWidgetRenderer.DEST_INSIGHTS,
+                WrappizWidgetRenderer.DEST_CATEGORIES -> {
+                    selectedTab = 1
+                    showAppearanceScreen = false
+                    showWidgetStudio = false
+                }
+                WrappizWidgetRenderer.DEST_WRAPPED -> {
+                    selectedTab = 2
+                    showAppearanceScreen = false
+                    showWidgetStudio = false
+                }
+                WrappizWidgetRenderer.DEST_TRACKING_SETTINGS -> {
+                    selectedTab = 3
+                    showAppearanceScreen = false
+                    showWidgetStudio = false
+                }
+            }
+            if (incomingWidgetDestination != null) {
+                onConsumeWidgetDestination()
             }
         }
 
@@ -216,8 +272,9 @@ fun WrappizRootApp(
             val uri = DataExportHelper.exportReelsToJsonUri(
                 context = context,
                 reels = recentReels,
-                recap = recap,
-                accountScopeLabel = viewModel.currentScopeLabel(status.profiles)
+                recap = homeRecap,
+                accountScopeLabel = viewModel.currentScopeLabel(status.profiles),
+                appearances = allAppearances
             )
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "application/json"
@@ -314,6 +371,56 @@ fun WrappizRootApp(
             return@WrappizTheme
         }
 
+        // Prevent flashing Home behind cinematic onboarding during initial datastore/marker load
+        if (!status.hasLoadedInitialPrefs) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color(ScrollversePalette.CREAM))
+            )
+            return@WrappizTheme
+        }
+
+        // Dedicated Full-Screen Edge-to-Edge Wrapped Player (no Scaffold / bottom navigation)
+        val launchedWrapped = activeWrappedSnapshot
+        if (launchedWrapped != null) {
+            FullScreenWrappedPlayer(
+                snapshot = launchedWrapped,
+                themeId = activeThemeId,
+                isDark = isDark,
+                excludeUsernamesByDefault = status.excludeUsernamesOnShare,
+                onClose = { activeWrappedSnapshot = null }
+            )
+            return@WrappizTheme
+        }
+
+        // Dedicated Full-Screen Comic Book x Sticker First-Launch / Replay Intro
+        if (showIntroRoute) {
+            val isReplay = forceReplayScrollverse && status.hasSeenScrollverseIntro
+            val finishIntro: (openOnboardingSheet: Boolean, launchSignIn: Boolean) -> Unit = { openSheet, signIn ->
+                forceReplayScrollverse = false
+                if (!status.hasSeenScrollverseIntro) {
+                    viewModel.setHasSeenScrollverseIntro(true)
+                }
+                if (signIn) {
+                    viewModel.startGoogleOAuthInBrowser(context)
+                }
+                if (openSheet && (!isReplay || !status.accessibilityEnabledInSettings)) {
+                    showOnboarding = true
+                }
+            }
+            CinematicIntroScreen(
+                isReplay = isReplay,
+                onGetStarted = { finishIntro(true, false) },
+                onSignIn = { finishIntro(true, true) },
+                onSkip = {
+                    val shouldOpenSetup = !isReplay && !status.accessibilityEnabledInSettings && !status.profileOnboardingCompleted
+                    finishIntro(shouldOpenSetup, false)
+                }
+            )
+            return@WrappizTheme
+        }
+
         // Optional Onboarding Theme Picker ("Make it yours.")
         if (showThemePickerOnboarding) {
             ThemeSelectionScreen(
@@ -339,6 +446,46 @@ fun WrappizRootApp(
         Box(modifier = Modifier.fillMaxSize()) {
             ThemedBackgroundCanvas()
 
+            if (showWidgetStudio) {
+                Box(modifier = Modifier.fillMaxSize().padding(top = 12.dp, bottom = 12.dp)) {
+                    val studioSnapshot = WidgetStatsSnapshot(
+                        todayReelsCount = status.todayReelsCount,
+                        todayDurationMinutes = (status.todayDurationMs / 60000L).toInt(),
+                        todaySessionsCount = sessions.count {
+                            java.time.Instant.ofEpochMilli(it.startedAtMs)
+                                .atZone(java.time.ZoneId.systemDefault())
+                                .toLocalDate() == java.time.LocalDate.now()
+                        },
+                        weeklyBars = (6L downTo 0L).map { d ->
+                            val date = java.time.LocalDate.now().minusDays(d)
+                            date.dayOfWeek.name.take(2) to dailyStats.filter { it.dateIso == date.toString() }.sumOf { it.totalTransitions }
+                        },
+                        weeklyTotalCount = dailyStats.take(7).sumOf { it.totalTransitions },
+                        topCategoryKey = recap.topGenre,
+                        topCategoryLabel = recap.topGenre?.takeIf { it != "UNKNOWN" }?.let {
+                            com.reelwrapped.app.domain.model.GenreCategory.fromStorageKey(it).displayName
+                        },
+                        topCategories = recap.topCategoriesBreakdown.take(4).map { it.displayLabel to it.percentOfClassified },
+                        metadataCoveragePercent = recap.coverage.genreCoveragePercent,
+                        monthlyReelsCount = recap.totalTransitions,
+                        monthlyDurationMinutes = recap.totalDurationMinutes,
+                        peakHour24 = recap.scrollDna.peakHour24,
+                        todaySponsoredCount = status.todaySponsoredCount,
+                        monthlySponsoredCount = recap.sponsoredAppearancesCount,
+                        trackingStatus = status.serviceStatus,
+                        trackingEnabled = status.trackingEnabled,
+                        appThemeId = activeThemeId,
+                        isIllustrative = false
+                    )
+                    WidgetStudioScreen(
+                        appThemeId = activeThemeId,
+                        realStatsSnapshot = studioSnapshot,
+                        onBack = { showWidgetStudio = false }
+                    )
+                }
+                return@Box
+            }
+
             if (showAppearanceScreen) {
                 Box(modifier = Modifier.fillMaxSize().padding(top = 12.dp, bottom = 12.dp)) {
                     AppearanceScreen(
@@ -357,7 +504,11 @@ fun WrappizRootApp(
                         onOpenLivePreview = { id, mode ->
                             previewRequest = ThemePreviewRequest(id, mode)
                         },
-                        onRestoreDefault = { viewModel.restoreAppearanceDefaults() }
+                        onRestoreDefault = { viewModel.restoreAppearanceDefaults() },
+                        onOpenWidgetStudio = {
+                            showAppearanceScreen = false
+                            showWidgetStudio = true
+                        }
                     )
                 }
                 return@Box
@@ -432,7 +583,8 @@ fun WrappizRootApp(
                             onOpenOnboarding = { showOnboarding = true },
                             onOpenThemePicker = { showThemePickerOnboarding = true },
                             onOpenWrapped = { selectedTab = 2 },
-                            onOpenProfile = { selectedTab = 3 }
+                            onOpenProfile = { selectedTab = 3 },
+                            onOpenWidgetStudio = { showWidgetStudio = true }
                         )
                         1 -> InsightsScreen(
                             dailyStats = dailyStats,
@@ -446,83 +598,26 @@ fun WrappizRootApp(
                                 viewModel.correctReelCategory(reelId, category)
                             }
                         )
-                        2 -> WrappedScreen(
-                            wrappedPeriod = wrappedPeriod,
-                            onSelectWrappedPeriod = { viewModel.setWrappedPeriod(it) },
-                            excludeUsernamesByDefault = status.excludeUsernamesOnShare,
-                            recap = recap,
-                            exportThemeId = resolvedExportThemeId,
-                            onCustomizeExportTheme = {
-                                previewRequest = ThemePreviewRequest(resolvedExportThemeId, PreviewTargetMode.WRAPPED_EXPORT)
-                            },
-                            onSharePng = { includeCreator ->
-                                val uri = RecapShareCardGenerator.generatePngUri(
-                                    context = context,
-                                    recap = recap,
-                                    includeCreatorHandle = includeCreator,
-                                    includeAccountUsername = false,
-                                    exportThemeId = resolvedExportThemeId,
-                                    isDarkVariant = null,
-                                    aspectNineSixteen = false
-                                )
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "image/png"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(shareIntent, "Share WrappiZ Card"))
-                            },
-                            onShareStoryPng = { includeCreator ->
-                                val uri = RecapShareCardGenerator.generatePngUri(
-                                    context = context,
-                                    recap = recap,
-                                    includeCreatorHandle = includeCreator,
-                                    includeAccountUsername = false,
-                                    exportThemeId = resolvedExportThemeId,
-                                    isDarkVariant = null,
-                                    aspectNineSixteen = true
-                                )
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "image/png"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(shareIntent, "Share WrappiZ 9:16 Story"))
-                            },
-                            onShareMp4 = { includeCreator ->
-                                try {
-                                    val uri = RecapMp4Generator.generateMp4Uri(
-                                        context = context,
-                                        recap = recap,
-                                        includeCreatorHandle = includeCreator,
-                                        includeAccountUsername = false,
-                                        exportThemeId = resolvedExportThemeId,
-                                        isDarkVariant = null
-                                    )
-                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                        type = "video/mp4"
-                                        putExtra(Intent.EXTRA_STREAM, uri)
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    context.startActivity(Intent.createChooser(shareIntent, "Share WrappiZ Story"))
-                                } catch (t: Throwable) {
-                                    Toast.makeText(context, "MP4 export error: ${t.message}", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            onExportJson = exportJsonAction,
-                            onCloseWrapped = { selectedTab = 0 }
+                        2 -> WrappedLandingScreen(
+                            reels = recentReels,
+                            sessions = sessions,
+                            dailyStats = dailyStats,
+                            onLaunchWrapped = { snapshot -> activeWrappedSnapshot = snapshot }
                         )
                         3 -> ProfileScreen(
                             status = status,
-                            logs = logs,
+                            lifetimeReelsCount = lifetimeReelsCount,
+                            lifetimeDurationMinutes = lifetimeDurationMinutes,
                             importStatusMessage = importStatusMessage,
+                            onSetDisplayName = { viewModel.setUserDisplayName(it) },
                             onOpenOnboarding = { showOnboarding = true },
                             onOpenAppearance = { showAppearanceScreen = true },
+                            onOpenWidgetStudio = { showWidgetStudio = true },
+                            onReplayScrollverseIntro = { forceReplayScrollverse = true },
                             onSelectAppTheme = { id ->
                                 viewModel.setAppTheme(id.storageKey)
                                 viewModel.setThemeOnboardingCompleted(true)
                             },
-                            onSaveSupabaseConfig = { url, anon -> viewModel.setSupabaseConfig(url, anon) },
                             onSignInWithGoogle = { viewModel.startGoogleOAuthInBrowser(context) },
                             onSignOutGoogle = { viewModel.signOutGoogleSession() },
                             onPickInstagramExport = {
@@ -565,9 +660,7 @@ fun WrappizRootApp(
                             onSetMilestonesEnabled = { viewModel.setMilestonesEnabled(it) },
                             onSetOverlayHapticsEnabled = { viewModel.setOverlayHapticsEnabled(it) },
                             onExportJson = exportJsonAction,
-                            onResetStats = { viewModel.clearLocalData() },
-                            onSetUiInspector = { viewModel.setUiInspectorEnabled(it) },
-                            onToggleTestOverlay = { viewModel.toggleTestOverlay() }
+                            onResetStats = { viewModel.clearLocalData() }
                         )
                     }
                 }

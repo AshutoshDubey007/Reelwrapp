@@ -19,6 +19,8 @@ import com.reelwrapped.app.data.local.NameCountTuple
 import com.reelwrapped.app.data.local.OverlayTheme
 import com.reelwrapped.app.data.local.RecognizedReelDao
 import com.reelwrapped.app.data.local.RecognizedReelEntity
+import com.reelwrapped.app.data.local.ReelAppearanceDao
+import com.reelwrapped.app.data.local.ReelAppearanceEntity
 import com.reelwrapped.app.data.local.TrackingSessionDao
 import com.reelwrapped.app.data.local.TrackingSessionEntity
 import com.reelwrapped.app.domain.model.CounterMode
@@ -47,6 +49,7 @@ sealed class AnalyticsScope {
 class MainViewModel @Inject constructor(
     private val coordinator: TrackingCoordinator,
     private val reelDao: RecognizedReelDao,
+    appearanceDao: ReelAppearanceDao,
     sessionDao: TrackingSessionDao,
     private val dailyStatDao: DailyStatDao,
     logDao: AccessibilityLogDao
@@ -57,7 +60,7 @@ class MainViewModel @Inject constructor(
     private val _analyticsScope = MutableStateFlow<AnalyticsScope>(AnalyticsScope.AllAccounts)
     val analyticsScope: StateFlow<AnalyticsScope> = _analyticsScope.asStateFlow()
 
-    private val _wrappedPeriod = MutableStateFlow(WrappedPeriod.ALL_TIME)
+    private val _wrappedPeriod = MutableStateFlow(WrappedPeriod.MONTHLY)
     val wrappedPeriod: StateFlow<WrappedPeriod> = _wrappedPeriod.asStateFlow()
 
     private val _importPreview = MutableStateFlow<ImportPreviewSummary?>(null)
@@ -67,6 +70,8 @@ class MainViewModel @Inject constructor(
     val importStatusMessage: StateFlow<String?> = _importStatusMessage.asStateFlow()
 
     private val allReelsFlow = reelDao.observeAllReels()
+    val allAppearances: StateFlow<List<ReelAppearanceEntity>> = appearanceDao.observeAllAppearances()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     private val allSessionsFlow = sessionDao.observeAllSessions()
     private val allDailyStatsFlow = dailyStatDao.observeRecentDays()
     private val activeProfileIdFlow = liveStatus.map { it.attribution.activeProfileId }.distinctUntilChanged()
@@ -224,6 +229,8 @@ class MainViewModel @Inject constructor(
     fun setWrappedExportInheritTheme(inherit: Boolean) = coordinator.setWrappedExportInheritTheme(inherit)
     fun setWrappedExportTheme(themeId: String) = coordinator.setWrappedExportTheme(themeId)
     fun setThemeOnboardingCompleted(completed: Boolean) = coordinator.setThemeOnboardingCompleted(completed)
+    fun setHasSeenScrollverseIntro(seen: Boolean) = coordinator.setHasSeenScrollverseIntro(seen)
+    fun setUserDisplayName(name: String) = coordinator.setUserDisplayName(name)
     fun restoreAppearanceDefaults() = coordinator.restoreAppearanceDefaults()
     fun setMilestonesEnabled(enabled: Boolean) = coordinator.setMilestonesEnabled(enabled)
     fun setOverlayHapticsEnabled(enabled: Boolean) = coordinator.setOverlayHapticsEnabled(enabled)
@@ -233,7 +240,6 @@ class MainViewModel @Inject constructor(
     fun clearLocalData() = coordinator.clearAllLocalData()
 
     fun selectTrackingProfile(profileId: String?) = coordinator.selectTrackingProfile(profileId)
-    fun setSupabaseConfig(url: String, anonKey: String) = coordinator.setSupabaseConfig(url, anonKey)
     fun signOutGoogleSession() = coordinator.signOutGoogleSession()
     fun startGoogleOAuthInBrowser(context: Context) = coordinator.startGoogleOAuthInBrowser(context)
     fun startMetaUnifiedLoginInBrowser(context: Context) = coordinator.startMetaUnifiedLoginInBrowser(context)

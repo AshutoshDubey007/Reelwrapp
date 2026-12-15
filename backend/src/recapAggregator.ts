@@ -17,24 +17,25 @@ export function aggregateRecapFromRecords(
   reels: SyncPayload["reels"],
   dailyStats: SyncPayload["dailyStats"]
 ): RecapAggregationResult {
+  const organicReels = reels.filter((r) => r.contentType !== "SPONSORED_AD");
   const totalTransitions =
     dailyStats.reduce((sum, d) => sum + d.totalTransitions, 0) ||
-    reels.reduce((sum, r) => sum + r.appearanceCount, 0);
+    organicReels.reduce((sum, r) => sum + r.appearanceCount, 0);
 
-  const uniqueMetadataRecords = reels.length;
-  const repeatedAppearances = reels.reduce(
+  const uniqueMetadataRecords = organicReels.length;
+  const repeatedAppearances = organicReels.reduce(
     (sum, r) => sum + Math.max(0, r.appearanceCount - 1),
     0
   );
   const totalDurationMs =
     dailyStats.reduce((sum, d) => sum + d.totalDurationMs, 0) ||
-    reels.reduce((sum, r) => sum + r.totalVisibleDurationMs, 0);
+    organicReels.reduce((sum, r) => sum + r.totalVisibleDurationMs, 0);
 
   const creatorMap = new Map<string, number>();
   const audioMap = new Map<string, number>();
   const genreMap = new Map<string, number>();
 
-  for (const r of reels) {
+  for (const r of organicReels) {
     if (r.creatorUsername) {
       creatorMap.set(
         r.creatorUsername,

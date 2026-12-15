@@ -87,20 +87,20 @@ interface RecognizedReelDao {
     @Query("SELECT * FROM recognized_reels WHERE (:profileId IS NULL AND profileId IS NULL) OR profileId = :profileId ORDER BY lastSeenMs DESC")
     suspend fun getAllReelsForScope(profileId: String?): List<RecognizedReelEntity>
 
-    @Query("SELECT * FROM recognized_reels ORDER BY lastSeenMs DESC LIMIT 200")
+    @Query("SELECT * FROM recognized_reels WHERE contentType != 'SPONSORED_AD' ORDER BY lastSeenMs DESC LIMIT 200")
     fun observeRecentReels(): Flow<List<RecognizedReelEntity>>
 
     @Query("SELECT * FROM recognized_reels ORDER BY lastSeenMs DESC")
     fun observeAllReels(): Flow<List<RecognizedReelEntity>>
 
-    @Query("SELECT * FROM recognized_reels WHERE appearanceCount > 1 ORDER BY appearanceCount DESC LIMIT 20")
+    @Query("SELECT * FROM recognized_reels WHERE contentType != 'SPONSORED_AD' AND appearanceCount > 1 ORDER BY appearanceCount DESC LIMIT 20")
     fun observeRepeatedReels(): Flow<List<RecognizedReelEntity>>
 
     @Query(
         """
         SELECT creatorUsername AS name, SUM(appearanceCount) AS count, SUM(totalVisibleDurationMs) AS durationMs
         FROM recognized_reels
-        WHERE creatorUsername IS NOT NULL AND creatorUsername != ''
+        WHERE contentType != 'SPONSORED_AD' AND creatorUsername IS NOT NULL AND creatorUsername != ''
         GROUP BY creatorUsername
         ORDER BY count DESC
         LIMIT 10
@@ -112,7 +112,7 @@ interface RecognizedReelDao {
         """
         SELECT audioLabel AS name, SUM(appearanceCount) AS count, SUM(totalVisibleDurationMs) AS durationMs
         FROM recognized_reels
-        WHERE audioLabel IS NOT NULL AND audioLabel != ''
+        WHERE contentType != 'SPONSORED_AD' AND audioLabel IS NOT NULL AND audioLabel != ''
         GROUP BY audioLabel
         ORDER BY count DESC
         LIMIT 10
@@ -124,6 +124,7 @@ interface RecognizedReelDao {
         """
         SELECT primaryGenre AS name, SUM(appearanceCount) AS count, SUM(totalVisibleDurationMs) AS durationMs
         FROM recognized_reels
+        WHERE contentType != 'SPONSORED_AD'
         GROUP BY primaryGenre
         ORDER BY count DESC
         LIMIT 10
@@ -145,6 +146,7 @@ interface RecognizedReelDao {
             classificationSource = :classificationSource,
             userCorrected = :userCorrected
         WHERE id = :reelId
+          AND (:expectedGenerationId <= 0 OR transitionGenerationId = 0 OR transitionGenerationId = :expectedGenerationId)
         """
     )
     suspend fun updateClassification(
@@ -155,7 +157,8 @@ interface RecognizedReelDao {
         metadataCoverage: Float,
         classifierVersion: String,
         classificationSource: String,
-        userCorrected: Boolean
+        userCorrected: Boolean,
+        expectedGenerationId: Long = 0L
     )
 
     @Query(
@@ -163,6 +166,7 @@ interface RecognizedReelDao {
         SELECT primaryGenre AS name, SUM(appearanceCount) AS count, SUM(totalVisibleDurationMs) AS durationMs
         FROM recognized_reels
         WHERE LOWER(creatorUsername) = LOWER(:creatorUsername)
+          AND contentType != 'SPONSORED_AD'
           AND primaryGenre != 'UNKNOWN'
           AND primaryGenre != 'OTHER'
           AND (detectionConfidence >= 0.65 OR userCorrected = 1)
@@ -170,6 +174,19 @@ interface RecognizedReelDao {
         """
     )
     suspend fun getHighConfidenceGenresForCreator(creatorUsername: String): List<NameCountTuple>
+
+    @Query(
+        """
+        UPDATE recognized_reels
+        SET contentType = 'SPONSORED_AD',
+            adEvidenceCsv = :evidenceCsv,
+            primaryGenre = 'UNKNOWN',
+            secondaryGenresCsv = '',
+            detectionConfidence = 0.0
+        WHERE id = :reelId AND contentType != 'SPONSORED_AD'
+        """
+    )
+    suspend fun markAsSponsoredAd(reelId: Long, evidenceCsv: String): Int
 
     @Query("UPDATE recognized_reels SET profileId = :newProfileId WHERE id IN (:ids)")
     suspend fun reassignReelsByIds(ids: List<Long>, newProfileId: String?)
@@ -188,6 +205,46 @@ interface RecognizedReelDao {
 interface ReelAppearanceDao {
     @Insert
     suspend fun insert(appearance: ReelAppearanceEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertIdempotent(appearance: ReelAppearanceEntity): Long
+
+    @Query(
+        """
+        UPDATE reel_appearances
+        SET recognizedReelId = :recognizedReelId,
+            contentFingerprint = :fingerprint,
+            visibleDurationMs = :durationMs,
+            monotonicDurationMs = :monotonicDurationMs,
+            matchClassification = :matchClassification,
+            contentType = :contentType,
+            isFinalized = 1,
+            metadataCompleteness = :completeness
+        WHERE id = :appearanceId
+        """
+    )
+    suspend fun finalizeById(
+        appearanceId: Long,
+        recognizedReelId: Long,
+        fingerprint: String,
+        durationMs: Long,
+        monotonicDurationMs: Long,
+        matchClassification: String,
+        contentType: String,
+        completeness: String
+    )
+
+    @Query("UPDATE reel_appearances SET contentType = 'SPONSORED_AD', isFinalized = 1 WHERE id = :appearanceId")
+    suspend fun markAsSponsoredAdById(appearanceId: Long): Int
+
+    @Query("SELECT * FROM reel_appearances ORDER BY appearedAtMs DESC")
+    fun observeAllAppearances(): Flow<List<ReelAppearanceEntity>>
+
+    @Query("SELECT * FROM reel_appearances ORDER BY appearedAtMs DESC")
+    suspend fun getAllAppearances(): List<ReelAppearanceEntity>
+
+    @Query("SELECT * FROM reel_appearances WHERE contentType != 'SPONSORED_AD' AND dateIso = :dateIso")
+    suspend fun getOrganicAppearancesForDate(dateIso: String): List<ReelAppearanceEntity>
 
     @Query("SELECT recognizedReelId FROM reel_appearances WHERE sessionId = :sessionId")
     suspend fun getReelIdsForSession(sessionId: Long): List<Long>

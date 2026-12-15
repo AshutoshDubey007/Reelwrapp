@@ -81,6 +81,160 @@
             </intent-filter>
         </receiver>
 
+        <activity
+            android:name=".widget.WrappizWidgetConfigureActivity"
+            android:exported="true"
+            android:label="Configure WrappiZ Widget"
+            android:theme="@style/Theme.ReelWrapped">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name=".widget.WidgetPinSuccessReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".widget.WrappizDailyCounterWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_desc_daily_counter">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.reelwrapped.app.ACTION_REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_daily_counter" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WrappizScrollTimeWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_desc_scroll_time">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.reelwrapped.app.ACTION_REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_scroll_time" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WrappizDailyOverviewWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_desc_daily_overview">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.reelwrapped.app.ACTION_REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_daily_overview" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WrappizWeeklyWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_desc_weekly_activity">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.reelwrapped.app.ACTION_REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_weekly_activity" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WrappizScrollDnaWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_desc_scroll_dna">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.reelwrapped.app.ACTION_REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_scroll_dna" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WrappizMonthlyWrappedWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_desc_monthly_wrapped">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.reelwrapped.app.ACTION_REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_monthly_wrapped" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WrappizMinimalCounterWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_desc_minimal_counter">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.reelwrapped.app.ACTION_REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_minimal_counter" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WrappizAdExposureWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_desc_ad_exposure">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.reelwrapped.app.ACTION_REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_ad_exposure" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WrappizStreakWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_desc_daily_streak">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.reelwrapped.app.ACTION_REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_daily_streak" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WrappizQuickInsightsWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_desc_quick_insights">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+                <action android:name="com.reelwrapped.app.ACTION_REFRESH_WIDGET" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_info_quick_insights" />
+        </receiver>
+
+        <receiver
+            android:name=".widget.WidgetDateChangeReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.DATE_CHANGED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

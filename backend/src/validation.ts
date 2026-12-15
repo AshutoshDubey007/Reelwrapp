@@ -28,6 +28,7 @@ export const SyncReelSchema = z.object({
   primaryGenre: z.string().max(48).default("UNKNOWN"),
   detectionConfidence: z.number().min(0).max(1).default(0),
   matchClassification: z.string().max(48).default("NEWLY_DETECTED"),
+  contentType: z.string().max(32).optional(),
   appearanceCount: z.number().int().min(1).max(10000),
   totalVisibleDurationMs: z.number().int().min(0).max(86_400_000),
   firstSeenMs: z.number().int().positive(),

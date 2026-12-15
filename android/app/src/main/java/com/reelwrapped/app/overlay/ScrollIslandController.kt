@@ -574,6 +574,8 @@ class ScrollIslandController(
         val statusText = when {
             status.testOverlayEnabled -> "Test Mode (Overlay Verification)"
             status.isPaused -> "Tracking paused"
+            status.currentContentType == com.reelwrapped.app.domain.model.ContentType.SPONSORED_AD &&
+                status.detectedScreen == InstagramScreen.INSTAGRAM_REELS -> "Sponsored ad · excluded from organic"
             status.detectedScreen == InstagramScreen.INSTAGRAM_REELS -> "Tracking active · ${status.lastDetectedSummary}"
             else -> "Waiting for Reels"
         }

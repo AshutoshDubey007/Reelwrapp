@@ -140,4 +140,21 @@ class WrappedAnalyticsEngineTest {
         assertThat(eraRecap.classifiedAppearancesCount).isEqualTo(8)
         assertThat(eraRecap.unclassifiedAppearancesCount).isEqualTo(0)
     }
+
+    @Test
+    fun `weekly monthly and yearly period filters isolate matching date ranges accurately`() {
+        val oldDay = DailyStatEntity(DailyStatEntity.scopeKey(null, "2025-11-10"), null, "2025-11-10", totalTransitions = 9)
+        val priorMonthDay = DailyStatEntity(DailyStatEntity.scopeKey(null, "2026-11-28"), null, "2026-11-28", totalTransitions = 5)
+        val thisWeekDay = DailyStatEntity(DailyStatEntity.scopeKey(null, "2026-12-08"), null, "2026-12-08", totalTransitions = 12)
+        val allDays = listOf(oldDay, priorMonthDay, thisWeekDay)
+        val now = java.time.LocalDate.of(2026, 12, 10)
+
+        val (_, _, weeklyDays) = WrappedAnalyticsEngine.filterByPeriod(emptyList(), emptyList(), allDays, com.reelwrapped.app.analytics.WrappedPeriod.WEEKLY, ZoneOffset.UTC, now)
+        val (_, _, monthlyDays) = WrappedAnalyticsEngine.filterByPeriod(emptyList(), emptyList(), allDays, com.reelwrapped.app.analytics.WrappedPeriod.MONTHLY, ZoneOffset.UTC, now)
+        val (_, _, yearlyDays) = WrappedAnalyticsEngine.filterByPeriod(emptyList(), emptyList(), allDays, com.reelwrapped.app.analytics.WrappedPeriod.YEARLY, ZoneOffset.UTC, now)
+
+        assertThat(weeklyDays.map { it.dateIso }).containsExactly("2026-12-08")
+        assertThat(monthlyDays.map { it.dateIso }).containsExactly("2026-12-08")
+        assertThat(yearlyDays.map { it.dateIso }).containsExactly("2026-11-28", "2026-12-08")
+    }
 }

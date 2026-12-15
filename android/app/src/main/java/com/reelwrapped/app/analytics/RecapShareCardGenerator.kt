@@ -1,5 +1,6 @@
 package com.reelwrapped.app.analytics
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -8,6 +9,8 @@ import android.graphics.Paint
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Environment
+import android.provider.MediaStore
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -15,6 +18,7 @@ import androidx.core.content.FileProvider
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.toColorInt
 import androidx.core.graphics.withTranslation
+import com.reelwrapped.app.data.local.DailyStatEntity
 import com.reelwrapped.app.ui.theme.FontRegistry
 import com.reelwrapped.app.ui.theme.HeroStyle
 import com.reelwrapped.app.ui.theme.ThemeId
@@ -232,5 +236,83 @@ object RecapShareCardGenerator {
         }
         bitmap.recycle()
         return outFile
+    }
+
+    fun generateConfiguredPngUri(
+        context: Context,
+        config: ExportConfiguration,
+        recap: WrappedRecapSummary,
+        dailyStats: List<DailyStatEntity>,
+        periodLabel: String
+    ): Pair<Uri, File> {
+        val file = renderConfiguredPngFile(context, config, recap, dailyStats, periodLabel)
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        return uri to file
+    }
+
+    internal fun renderConfiguredPngFile(
+        context: Context,
+        config: ExportConfiguration,
+        recap: WrappedRecapSummary,
+        dailyStats: List<DailyStatEntity>,
+        periodLabel: String
+    ): File {
+        val w = config.aspectRatio.widthPx
+        val h = config.aspectRatio.heightPx
+        val bitmap = createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val settleTime = config.durationSeconds.coerceAtLeast(1).toFloat() * 0.78f
+        AnimatedShareCardRenderer.renderFrame(
+            context = context,
+            canvas = canvas,
+            width = w,
+            height = h,
+            config = config.copy(format = ShareExportFormat.STATIC_PNG, reducedMotion = true),
+            recap = recap,
+            dailyStats = dailyStats,
+            periodLabel = periodLabel,
+            timeSec = settleTime
+        )
+        val outDir = File(context.cacheDir, "recaps").apply { mkdirs() }
+        pruneOldExports(outDir)
+        val fileName = "wrappiz_${config.themeId.storageKey.lowercase()}_${config.aspectRatio.name.lowercase()}.png"
+        val outFile = File(outDir, fileName)
+        FileOutputStream(outFile).use { fos ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 96, fos)
+        }
+        bitmap.recycle()
+        return outFile
+    }
+
+    fun saveImageFileToMediaStore(context: Context, sourceFile: File, displayName: String): Uri? {
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/WrappiZ")
+            put(MediaStore.Images.Media.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val destUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+        return try {
+            resolver.openOutputStream(destUri)?.use { os ->
+                sourceFile.inputStream().use { ins -> ins.copyTo(os) }
+            }
+            values.clear()
+            values.put(MediaStore.Images.Media.IS_PENDING, 0)
+            resolver.update(destUri, values, null, null)
+            destUri
+        } catch (_: Throwable) {
+            resolver.delete(destUri, null, null)
+            null
+        }
+    }
+
+    internal fun pruneOldExports(dir: File, maxAgeMs: Long = 3_600_000L) {
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.lastModified() < cutoff) {
+                f.delete()
+            }
+        }
     }
 }

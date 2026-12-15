@@ -9,18 +9,18 @@
 
 Verified on the latest release build (`.\gradlew.bat assembleRelease bundleRelease --no-daemon`):
 - **`debuggable=false` & `jniDebuggable=false`**: Confirmed (`Release debuggable_attr_count = 0` in compiled release `AndroidManifest.xml` via `aapt2`).
-- **R8 Minification & Resource Shrinking (`isMinifyEnabled = true`, `isShrinkResources = true`)**: Enabled cleanly (`proguard-rules.pro` preserves `ReelsAccessibilityService`, `FloatingCounterService`, `BootCompletedReceiver`, `CloudSyncWorker`, and Room `@Entity`/`@Dao`).
+- **R8 Minification & Resource Shrinking (`isMinifyEnabled = true`, `isShrinkResources = true`)**: Enabled cleanly (`proguard-rules.pro` preserves `ReelsAccessibilityService`, `FloatingCounterService`, `BootCompletedReceiver`, `CloudSyncWorker`, and Room `@Entity`/`@Dao`; AAPT keep rules preserve all `8` `Wrappiz*WidgetProvider`s & `WrappizWidgetConfigureActivity`).
 - **All Bundled Fonts Preserved**: Verified **`49/49` `.ttf` fonts** (including `Bricolage Grotesque`, all 14 theme typography profiles, and `Noto Sans Devanagari`) survived resource shrinking inside `app-release-unsigned.apk`.
 - **Development Diagnostics Excluded from Release**:
   - `ProfileScreen` Developer Diagnostics UI, `TrackingCoordinator.toggleTestOverlay()`, `setUiInspectorEnabled()`, `ReelsAccessibilityService` event `Log.d`, and `TrackingCoordinator` decision `Log.d` are gated behind `if (BuildConfig.DEBUG)`.
   - `proguard-rules.pro` adds `-assumenosideeffects class android.util.Log { d(...); v(...); }`.
-  - Release `classes.dex` scan confirmed **`0` occurrences** of debug `"decision screen="` strings, **`0` occurrences** of `MediaProjection`, `AudioPlaybackCapture`, `SYSTEM_ALERT_WINDOW`, `getInstalledPackages`, or `USAGE_STATS`.
+  - Release `classes*.dex` scan confirmed **`0` occurrences** of debug `"decision screen="` strings, **`0` occurrences** of `MediaProjection`, `AudioPlaybackCapture`, `SYSTEM_ALERT_WINDOW`, `getInstalledPackages`, or `USAGE_STATS`.
 - **Generated Artifacts**:
-  - Updated Debug APK: `android/app/build/outputs/apk/debug/app-debug.apk` (**`66,466,629` bytes / `63.39 MB`**, SHA-256 `db0369a557591a9374764e2720457073bede8cb3a49f2066c27919413b85154d`)
-  - Instrumentation Test APK: `android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` (**`4,052,723` bytes / `3.86 MB`**)
-  - Debug AAB: `android/app/build/outputs/bundle/debug/app-debug.aab` (**`19,398,799` bytes / `18.50 MB`**)
-  - Unsigned Release APK: `android/app/build/outputs/apk/release/app-release-unsigned.apk` (**`6,460,608` bytes / `6.16 MB`**)
-  - Unsigned Release AAB: `android/app/build/outputs/bundle/release/app-release.aab` (**`7,350,034` bytes / `7.01 MB`**)
+  - Updated Debug APK: `android/app/build/outputs/apk/debug/app-debug.apk` (**`66,822,189` bytes / `63.73 MB`**, SHA-256 `f0bc560ab47d10c1ce19febec4851c2abba3861fc64864ec3912c7428378d639`)
+  - Instrumentation Test APK: `android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk` (**`4,052,779` bytes / `3.87 MB`**, SHA-256 `9fe747d63f624681eaa75bbf25f07935eda12451c901d4766f7fa4b2e9eb32ff`)
+  - Debug AAB: `android/app/build/outputs/bundle/debug/app-debug.aab` (**`19,645,407` bytes / `18.74 MB`**, SHA-256 `f08dd06748b950dfbfc2c5adde2e3ac4b3206c7703c31c38578f537b5427ee79`)
+  - Unsigned Release APK: `android/app/build/outputs/apk/release/app-release-unsigned.apk` (**`6,668,828` bytes / `6.36 MB`**, SHA-256 `5675974a7ebe25976e74917b2e68532e9358aa2df4f62864093e41b961237e41`)
+  - Unsigned Release AAB: `android/app/build/outputs/bundle/release/app-release.aab` (**`7,657,488` bytes / `7.30 MB`**, SHA-256 `12de8ee6cbf883dd74a00536fb2fa20c70b993c5cc5e6b914645c2ccf3592ecf`)
 
 ---
 
@@ -60,7 +60,7 @@ Implemented across `TrackingCoordinator.kt`, `ReelsAccessibilityService.kt`, `Sc
 |---|---|---|
 | **IRCTC Compatibility (Signed / Play Build)** | Sideloaded debug APK (`app-debug.apk`) flagged as `"WrappiZ"` by IRCTC Appdome, whereas Play-installed `BrainPal` (`com.brainrot.android`) was not flagged. Signed release & Play Internal Testing builds are **untested**. | Sign `app-release.aab`, upload to Play Internal Testing, test manually on `motorola_edge_50_fusion` with **Developer Options & ADB OFF** across IRCTC, GPay, PhonePe, Paytm, UTS, SBI YONO, and CRIS SwaRail. |
 | **IRCTC / Appdome Official Compatibility Inquiry** *(if Play release still blocked)* | Prepared below | Contact CRIS / IRCTC support (`care@irctc.co.in`) citing Play Store package ID `com.reelwrapped.app`, `isAccessibilityTool=false`, `android:packageNames="com.instagram.android"`, zero `SYSTEM_ALERT_WINDOW`, `allowAudioPlaybackCapture=false`, and SHA-256 Play App Signing certificate. |
-| **>= 100 Real-World Ground-Truth Reel Validation** | **Pending human test** *(unit `26/26` passed; prior hardware `WrappizInstrumentedTest` `3/3` cannot substitute for real Instagram swipes)*. | Human tester runs `>=100` real Instagram Reels covering rapid swipes, cancelled swipes, comments, account switches, exits, and screen lock (`target >= 99%` precision & recall). |
+| **>= 100 Real-World Ground-Truth Reel + Ad + Comment Validation** | **Pending human test** *(unit `36/36` & P0 matrix `5/5` passed; `connectedDebugAndroidTest` on latest build pending ADB)* | Human tester runs `>=100` organic Reels, `20` comment cycles, `50` comment scrolls, `10` share sheets, `10` caption expansions, `20` cancelled swipes, and `>=20` natural ads (`target >= 99%` precision & recall, `0` comment/ad false positives). |
 | **Google Play Accessibility Policy Approval** | **External Blocker** | Formal Play Console App Review of non-disability `AccessibilityService` use case. |
 | **Supabase Remote Migrations (`005` & `006`)** | **Pending Owner CLI Auth/Approval** | Run `npx supabase migration list` -> `db push` on `dpcemlgmpbfnrbcwrpro`. |
 | **Android Signing Keystore Env Vars** | **Unset on host** | Supply `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`. |

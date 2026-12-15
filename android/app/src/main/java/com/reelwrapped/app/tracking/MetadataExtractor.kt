@@ -22,6 +22,17 @@ object MetadataExtractor {
     private val devanagariRegex = Regex("""[\u0900-\u097F]""")
     private val trailingMoreRegex = Regex("""(?:\.\.\.|…)?\s*(?:see more|more)$""", RegexOption.IGNORE_CASE)
     private val timeTokenRegex = Regex("""^\d+[smhdw]$""", RegexOption.IGNORE_CASE)
+    private val commentSubtreeKeywords = listOf(
+        "comment_composer", "comment_list", "comment_row", "comments_sheet",
+        "comment_sheet", "comment_thread", "comment_header", "comment_sort",
+        "layout_comment", "row_comment", "comment_emoji", "comment_action",
+        "comment_input"
+    )
+    private val ctaNoiseLabels = setOf(
+        "shop now", "learn more", "install now", "download", "sign up",
+        "contact us", "buy now", "book now", "apply now", "get quote",
+        "order now", "get offer", "visit instagram profile"
+    )
 
     private val hinglishMarkers = setOf(
         "bhai", "yaar", "kya", "hai", "hain", "nahi", "karo", "kaise", "mera", "meri", "mere", "tera",
@@ -72,9 +83,30 @@ object MetadataExtractor {
     private fun isUiNoise(text: String): Boolean {
         val lower = text.lowercase()
         if (lower in uiNoiseExact) return true
+        if (lower in ctaNoiseLabels) return true
         if (timeTokenRegex.matches(lower)) return true
         if (ufiCountPrefixes.any { lower.startsWith(it) || lower.contains(it) }) return true
         return false
+    }
+
+    private fun isCommentSubtreeNode(node: AccessibilityNodeSnapshot): Boolean {
+        val id = node.viewIdResourceName?.lowercase().orEmpty()
+        return commentSubtreeKeywords.any { id.contains(it) }
+    }
+
+    private fun flattenNonCommentVisibleNodes(root: AccessibilityNodeSnapshot): List<AccessibilityNodeSnapshot> {
+        val out = mutableListOf<AccessibilityNodeSnapshot>()
+        fun walk(node: AccessibilityNodeSnapshot) {
+            if (isCommentSubtreeNode(node)) return
+            if (node.isVisibleToUser) {
+                out.add(node)
+            }
+            for (child in node.children) {
+                walk(child)
+            }
+        }
+        walk(root)
+        return out
     }
 
     private fun cleanTruncatedCaption(raw: String): String {
@@ -92,8 +124,8 @@ object MetadataExtractor {
 
     fun extract(root: AccessibilityNodeSnapshot?): ReelMetadataSnapshot {
         if (root == null) return ReelMetadataSnapshot()
-        val nodes = root.flatten().filter { it.isVisibleToUser }.toList().ifEmpty {
-            root.flatten().toList()
+        val nodes = flattenNonCommentVisibleNodes(root).ifEmpty {
+            root.flatten().filter { !isCommentSubtreeNode(it) }.toList()
         }
 
         var creator: String? = null

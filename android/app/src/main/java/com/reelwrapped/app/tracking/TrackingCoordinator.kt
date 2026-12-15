@@ -15,6 +15,7 @@ import com.reelwrapped.app.data.local.ConsentRecordEntity
 import com.reelwrapped.app.data.local.CounterSize
 import com.reelwrapped.app.data.local.DailyStatDao
 import com.reelwrapped.app.data.local.DailyStatEntity
+import com.reelwrapped.app.data.local.InstallIntroStore
 import com.reelwrapped.app.data.local.InstagramProfileDao
 import com.reelwrapped.app.data.local.InstagramProfileEntity
 import com.reelwrapped.app.data.local.OverlayTheme
@@ -27,6 +28,7 @@ import com.reelwrapped.app.data.local.TrackingPreferences
 import com.reelwrapped.app.data.local.TrackingSessionDao
 import com.reelwrapped.app.data.local.TrackingSessionEntity
 import com.reelwrapped.app.domain.model.ClassificationSource
+import com.reelwrapped.app.domain.model.ContentType
 import com.reelwrapped.app.domain.model.CounterMode
 import com.reelwrapped.app.domain.model.GenreCategory
 import com.reelwrapped.app.domain.model.MatchClassification
@@ -86,6 +88,12 @@ data class DebugDiagnosticsState(
     val lastDetectionToCounterLatencyMs: Long = 0L,
     val lastClassificationLatencyMs: Long = 0L,
     val classificationQueueDroppedCount: Int = 0,
+    val adDetectedCount: Int = 0,
+    val adReconciledCount: Int = 0,
+    val unresolvedTransitionsCount: Int = 0,
+    val droppedMetadataEventsCount: Int = 0,
+    val distinctFingerprintsCount: Int = 0,
+    val staleMetadataStrippedCount: Int = 0,
     val lastRejectionReason: String = "None",
     val lastMetadataSummary: String = "None",
     val lastDetectionConfidence: Float = 0f,
@@ -109,6 +117,9 @@ data class LiveTrackingStatus(
     val trackingState: TrackingState = TrackingState.OUTSIDE_INSTAGRAM,
     val testOverlayEnabled: Boolean = false,
     val todayReelsCount: Int = 0,
+    val todaySponsoredCount: Int = 0,
+    val currentContentType: ContentType = ContentType.ORGANIC_REEL,
+    val currentAdEvidence: List<String> = emptyList(),
     val currentSessionReelsCount: Int = 0,
     val currentSessionDurationMs: Long = 0L,
     val todayDurationMs: Long = 0L,
@@ -134,8 +145,8 @@ data class LiveTrackingStatus(
     val profileOnboardingCompleted: Boolean = false,
     val localOnlyMode: Boolean = true,
     val excludeUsernamesOnShare: Boolean = true,
-    val supabaseUrl: String = "",
-    val supabaseAnonKey: String = "",
+    val cloudBackupConfigured: Boolean = false,
+    val userDisplayName: String = "",
     val googleAuthSignedIn: Boolean = false,
     val googleOwnerConflict: Boolean = false,
     val metaOAuthBusy: Boolean = false,
@@ -147,6 +158,8 @@ data class LiveTrackingStatus(
     val wrappedExportInheritTheme: Boolean = true,
     val wrappedExportThemeId: String = "SUNSET_SOCIAL",
     val hasCompletedThemeOnboarding: Boolean = false,
+    val hasSeenScrollverseIntro: Boolean = false,
+    val hasLoadedInitialPrefs: Boolean = false,
     val diagnostics: DebugDiagnosticsState = DebugDiagnosticsState()
 )
 
@@ -164,14 +177,40 @@ class TrackingCoordinator @Inject constructor(
     private val accessibilityLogDao: AccessibilityLogDao
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val installIntroStore = InstallIntroStore(context)
     private val coordinatorMutex = Mutex()
+    private val startupReady = kotlinx.coroutines.CompletableDeferred<Unit>()
     private val stateMachine = ReelsStateMachine()
     private val attributionMachine = AccountAttributionStateMachine()
-    private val signalChannel = Channel<AccessibilitySignal>(Channel.UNLIMITED)
-    private data class ClassificationTask(val reelId: Long, val snapshot: ReelMetadataSnapshot)
-    private var classificationChannel = Channel<ClassificationTask>(capacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val signalChannel = Channel<AccessibilitySignal>(capacity = 512)
+    private data class ClassificationTask(
+        val reelId: Long,
+        val expectedGenerationId: Long,
+        val snapshot: ReelMetadataSnapshot
+    )
+    private var classificationChannel = Channel<ClassificationTask>(capacity = 24, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private var classificationWorkerJob: Job? = null
     private val creatorHistoryCache = mutableMapOf<String, Map<GenreCategory, Int>>()
+
+    internal var monotonicClockProvider: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+
+    private data class PoisonSignature(
+        val generationId: Long = 0L,
+        val transitionElapsedMs: Long = 0L,
+        val creator: String? = null,
+        val caption: String? = null,
+        val audioTitle: String? = null,
+        val hashtags: Set<String> = emptySet(),
+        val hasNewDistinctFieldSeen: Boolean = false
+    )
+
+    private var activeTransitionGenerationId: Long = 0L
+    private var activeAppearanceUuid: String? = null
+    private var activeAppearanceDbId: Long? = null
+    private var activeGenerationFinalized: Boolean = true
+    private var intervalActiveStartMonoMs: Long? = null
+    private var accumulatedActiveMonotonicMs: Long = 0L
+    private var previousPoison: PoisonSignature = PoisonSignature()
 
     private val _liveStatus = MutableStateFlow(LiveTrackingStatus())
     val liveStatus: StateFlow<LiveTrackingStatus> = _liveStatus.asStateFlow()
@@ -179,6 +218,7 @@ class TrackingCoordinator @Inject constructor(
     // Single authoritative in-memory state owned exclusively by the serialized processor
     private var activeProfileId: String? = null
     private var authoritativeTodayCount: Int = 0
+    private var authoritativeTodaySponsoredCount: Int = 0
     private var authoritativeTodayDurationMs: Long = 0L
     private var historicalOtherProfilesTodayCount: Int = 0
     private var historicalOtherProfilesTodayDurationMs: Long = 0L
@@ -189,6 +229,11 @@ class TrackingCoordinator @Inject constructor(
     private var activeReelTransitionAtMs: Long = 0L
     private var previousReelCreator: String? = null
     private var pendingMetadata: ReelMetadataSnapshot = ReelMetadataSnapshot()
+    private var pendingContentType: ContentType = ContentType.ORGANIC_REEL
+    private var pendingAdEvidence: List<String> = emptyList()
+    private var activeReelCountedAsOrganic: Boolean = false
+    private var activeReelReconciledAsAd: Boolean = false
+    private var activeReelDbDateIso: String? = null
     private var recentReelsCache: MutableList<RecognizedReelEntity> = mutableListOf()
     private var knownProfilesCache: List<InstagramProfileEntity> = emptyList()
     private val declinedUsernamesCache: MutableSet<String> = mutableSetOf()
@@ -208,86 +253,98 @@ class TrackingCoordinator @Inject constructor(
         scope.launch {
             profileDao.observeActiveProfiles().collectLatest { list ->
                 knownProfilesCache = list
-                _liveStatus.value = _liveStatus.value.copy(profiles = list)
+                _liveStatus.update { it.copy(profiles = list) }
             }
         }
     }
 
     private fun seedAuthoritativeCountsAndStartProcessor() {
         scope.launch {
-            val initialPrefs = preferences.prefsFlow.first()
-            val profiles = profileDao.getActiveProfiles()
-            knownProfilesCache = profiles
+            coordinatorMutex.withLock {
+                val initialPrefs = preferences.prefsFlow.first()
+                val profiles = profileDao.getActiveProfiles()
+                knownProfilesCache = profiles
 
-            // Simplified product direction: track combined activity under the WrappiZ user without Instagram profile linking.
-            activeProfileId = null
-            val restoredAttr = AccountAttributionState(
-                activeProfileId = null,
-                username = null,
-                userConfirmedProfileAssociation = false,
-                deviceObservedIdentity = null,
-                identificationMethod = "COMBINED",
-                confidence = 1.0f,
-                activeTrackingStatus = if (initialPrefs.trackingEnabled) "ACTIVE" else "COMBINED",
-                trackingConsentGranted = initialPrefs.trackingEnabled,
-                status = AccountAttributionStatus.UNASSIGNED
-            )
-            attributionMachine.restore(restoredAttr)
+                // Simplified product direction: track combined activity under the WrappiZ user without Instagram profile linking.
+                activeProfileId = null
+                val restoredAttr = AccountAttributionState(
+                    activeProfileId = null,
+                    username = null,
+                    userConfirmedProfileAssociation = false,
+                    deviceObservedIdentity = null,
+                    identificationMethod = "COMBINED",
+                    confidence = 1.0f,
+                    activeTrackingStatus = if (initialPrefs.trackingEnabled) "ACTIVE" else "COMBINED",
+                    trackingConsentGranted = initialPrefs.trackingEnabled,
+                    status = AccountAttributionStatus.UNASSIGNED
+                )
+                attributionMachine.restore(restoredAttr)
 
-            val accEnabled = isAccessibilityServiceEnabledInSettings() || _liveStatus.value.accessibilityConnected
-            val autoEnableTracking = accEnabled && !initialPrefs.userStoppedTracking
-            if (autoEnableTracking && !initialPrefs.trackingEnabled) {
-                preferences.setTrackingEnabled(true)
+                val accEnabled = isAccessibilityServiceEnabledInSettings() || _liveStatus.value.accessibilityConnected
+                val autoEnableTracking = accEnabled && !initialPrefs.userStoppedTracking
+                if (autoEnableTracking && !initialPrefs.trackingEnabled) {
+                    preferences.setTrackingEnabled(true)
+                }
+                val effectiveTracking = initialPrefs.trackingEnabled || autoEnableTracking
+
+                val today = LocalDate.now().toString()
+                val todayStats = dailyStatDao.getAllByDate(today)
+                historicalOtherProfilesTodayCount = todayStats.filter { it.profileId != null }.sumOf { it.totalTransitions }
+                historicalOtherProfilesTodayDurationMs = todayStats.filter { it.profileId != null }.sumOf { it.totalDurationMs }
+                val unassignedStat = todayStats.firstOrNull { it.profileId == null }
+                authoritativeTodayCount = historicalOtherProfilesTodayCount + (unassignedStat?.totalTransitions ?: 0)
+                authoritativeTodaySponsoredCount = todayStats.sumOf { it.sponsoredCount }
+                authoritativeTodayDurationMs = historicalOtherProfilesTodayDurationMs + (unassignedStat?.totalDurationMs ?: 0L)
+                recentReelsCache = reelDao.getRecentReels().toMutableList()
+
+                _liveStatus.update { cur ->
+                    cur.copy(
+                        accessibilityEnabledInSettings = accEnabled,
+                        trackingEnabled = effectiveTracking,
+                        floatingCounterEnabled = initialPrefs.floatingCounterEnabled,
+                        counterMode = initialPrefs.counterMode,
+                        counterSize = initialPrefs.counterSize,
+                        overlayTheme = initialPrefs.overlayTheme,
+                        milestonesEnabled = initialPrefs.milestonesEnabled,
+                        overlayHapticsEnabled = initialPrefs.overlayHapticsEnabled,
+                        pillX = initialPrefs.pillX,
+                        pillY = initialPrefs.pillY,
+                        pillMinimized = initialPrefs.pillMinimized,
+                        pillOpacityPercent = initialPrefs.pillOpacityPercent,
+                        profiles = profiles,
+                        attribution = restoredAttr,
+                        profileOnboardingCompleted = initialPrefs.profileOnboardingCompleted,
+                        localOnlyMode = initialPrefs.localOnlyMode,
+                        excludeUsernamesOnShare = initialPrefs.excludeUsernamesOnShare,
+                        cloudBackupConfigured = (initialPrefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL }.startsWith("https://") &&
+                            initialPrefs.supabaseAnonKey.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_ANON_KEY }.isNotBlank()),
+                        userDisplayName = initialPrefs.userDisplayName,
+                        googleAuthSignedIn = initialPrefs.supabaseAccessToken.isNotBlank(),
+                        googleOwnerConflict = com.reelwrapped.app.auth.MetaUnifiedLoginManager.hasGoogleAccountOwnershipConflict(
+                            initialPrefs.googleOwnerUserId,
+                            com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(initialPrefs.supabaseAccessToken)
+                        ),
+                        appThemeId = initialPrefs.appThemeId,
+                        themeVariant = initialPrefs.themeVariant,
+                        decorativeAnimationsEnabled = initialPrefs.decorativeAnimationsEnabled,
+                        scrollIslandInheritTheme = initialPrefs.scrollIslandInheritTheme,
+                        scrollIslandCustomThemeId = initialPrefs.scrollIslandCustomThemeId,
+                        wrappedExportInheritTheme = initialPrefs.wrappedExportInheritTheme,
+                        wrappedExportThemeId = initialPrefs.wrappedExportThemeId,
+                        hasCompletedThemeOnboarding = initialPrefs.hasCompletedThemeOnboarding,
+                        hasSeenScrollverseIntro = installIntroStore.hasCompletedForCurrentInstall(
+                            legacyDataStoreCompleted = initialPrefs.hasSeenScrollverseIntro
+                        ),
+                        hasLoadedInitialPrefs = true,
+                        todayReelsCount = authoritativeTodayCount,
+                        todaySponsoredCount = authoritativeTodaySponsoredCount,
+                        todayDurationMs = authoritativeTodayDurationMs,
+                        todayGapsCount = todayStats.sumOf { it.trackingGapsCount }
+                    )
+                }
+                recomputeServiceStatus()
+                startupReady.complete(Unit)
             }
-            val effectiveTracking = initialPrefs.trackingEnabled || autoEnableTracking
-
-            val today = LocalDate.now().toString()
-            val todayStats = dailyStatDao.getAllByDate(today)
-            historicalOtherProfilesTodayCount = todayStats.filter { it.profileId != null }.sumOf { it.totalTransitions }
-            historicalOtherProfilesTodayDurationMs = todayStats.filter { it.profileId != null }.sumOf { it.totalDurationMs }
-            val unassignedStat = todayStats.firstOrNull { it.profileId == null }
-            authoritativeTodayCount = historicalOtherProfilesTodayCount + (unassignedStat?.totalTransitions ?: 0)
-            authoritativeTodayDurationMs = historicalOtherProfilesTodayDurationMs + (unassignedStat?.totalDurationMs ?: 0L)
-            recentReelsCache = reelDao.getRecentReels().toMutableList()
-
-            _liveStatus.value = _liveStatus.value.copy(
-                accessibilityEnabledInSettings = accEnabled,
-                trackingEnabled = effectiveTracking,
-                floatingCounterEnabled = initialPrefs.floatingCounterEnabled,
-                counterMode = initialPrefs.counterMode,
-                counterSize = initialPrefs.counterSize,
-                overlayTheme = initialPrefs.overlayTheme,
-                milestonesEnabled = initialPrefs.milestonesEnabled,
-                overlayHapticsEnabled = initialPrefs.overlayHapticsEnabled,
-                pillX = initialPrefs.pillX,
-                pillY = initialPrefs.pillY,
-                pillMinimized = initialPrefs.pillMinimized,
-                pillOpacityPercent = initialPrefs.pillOpacityPercent,
-                profiles = profiles,
-                attribution = restoredAttr,
-                profileOnboardingCompleted = initialPrefs.profileOnboardingCompleted,
-                localOnlyMode = initialPrefs.localOnlyMode,
-                excludeUsernamesOnShare = initialPrefs.excludeUsernamesOnShare,
-                supabaseUrl = initialPrefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL },
-                supabaseAnonKey = initialPrefs.supabaseAnonKey.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_ANON_KEY },
-                googleAuthSignedIn = initialPrefs.supabaseAccessToken.isNotBlank(),
-                googleOwnerConflict = com.reelwrapped.app.auth.MetaUnifiedLoginManager.hasGoogleAccountOwnershipConflict(
-                    initialPrefs.googleOwnerUserId,
-                    com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(initialPrefs.supabaseAccessToken)
-                ),
-                appThemeId = initialPrefs.appThemeId,
-                themeVariant = initialPrefs.themeVariant,
-                decorativeAnimationsEnabled = initialPrefs.decorativeAnimationsEnabled,
-                scrollIslandInheritTheme = initialPrefs.scrollIslandInheritTheme,
-                scrollIslandCustomThemeId = initialPrefs.scrollIslandCustomThemeId,
-                wrappedExportInheritTheme = initialPrefs.wrappedExportInheritTheme,
-                wrappedExportThemeId = initialPrefs.wrappedExportThemeId,
-                hasCompletedThemeOnboarding = initialPrefs.hasCompletedThemeOnboarding,
-                todayReelsCount = authoritativeTodayCount,
-                todayDurationMs = authoritativeTodayDurationMs,
-                todayGapsCount = todayStats.sumOf { it.trackingGapsCount }
-            )
-            recomputeServiceStatus()
 
             // Reclassify stored UNKNOWN reels asynchronously without delaying live Reel signals
             launch { reclassifyUnknownFromStoredMetadata() }
@@ -303,7 +360,7 @@ class TrackingCoordinator @Inject constructor(
     private suspend fun reclassifyUnknownFromStoredMetadata() {
         val recent = reelDao.getRecentReels()
         for (reel in recent) {
-            if (reel.primaryGenre != "UNKNOWN") continue
+            if (reel.primaryGenre != "UNKNOWN" || reel.contentType == "SPONSORED_AD") continue
             val snap = ReelMetadataSnapshot(
                 creatorUsername = reel.creatorUsername,
                 caption = reel.captionSnippet,
@@ -327,9 +384,11 @@ class TrackingCoordinator @Inject constructor(
     private fun observeDbRecordCount() {
         scope.launch {
             reelDao.observeRecentReels().collectLatest { list ->
-                _liveStatus.value = _liveStatus.value.copy(
-                    diagnostics = _liveStatus.value.diagnostics.copy(databaseRecordCount = list.size)
-                )
+                _liveStatus.update { cur ->
+                    cur.copy(
+                        diagnostics = cur.diagnostics.copy(databaseRecordCount = list.size)
+                    )
+                }
             }
         }
     }
@@ -337,38 +396,46 @@ class TrackingCoordinator @Inject constructor(
     private fun observePreferences() {
         scope.launch {
             preferences.prefsFlow.collectLatest { prefs ->
-                _liveStatus.value = _liveStatus.value.copy(
-                    trackingEnabled = prefs.trackingEnabled,
-                    floatingCounterEnabled = prefs.floatingCounterEnabled,
-                    counterMode = prefs.counterMode,
-                    counterSize = prefs.counterSize,
-                    overlayTheme = prefs.overlayTheme,
-                    milestonesEnabled = prefs.milestonesEnabled,
-                    overlayHapticsEnabled = prefs.overlayHapticsEnabled,
-                    pillX = prefs.pillX,
-                    pillY = prefs.pillY,
-                    pillMinimized = prefs.pillMinimized,
-                    pillOpacityPercent = prefs.pillOpacityPercent,
-                    profileOnboardingCompleted = prefs.profileOnboardingCompleted,
-                    localOnlyMode = prefs.localOnlyMode,
-                    excludeUsernamesOnShare = prefs.excludeUsernamesOnShare,
-                    supabaseUrl = prefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL },
-                    supabaseAnonKey = prefs.supabaseAnonKey.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_ANON_KEY },
-                    googleAuthSignedIn = prefs.supabaseAccessToken.isNotBlank(),
-                    googleOwnerConflict = com.reelwrapped.app.auth.MetaUnifiedLoginManager.hasGoogleAccountOwnershipConflict(
-                        prefs.googleOwnerUserId,
-                        com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(prefs.supabaseAccessToken)
-                    ),
-                    appThemeId = prefs.appThemeId,
-                    themeVariant = prefs.themeVariant,
-                    decorativeAnimationsEnabled = prefs.decorativeAnimationsEnabled,
-                    scrollIslandInheritTheme = prefs.scrollIslandInheritTheme,
-                    scrollIslandCustomThemeId = prefs.scrollIslandCustomThemeId,
-                    wrappedExportInheritTheme = prefs.wrappedExportInheritTheme,
-                    wrappedExportThemeId = prefs.wrappedExportThemeId,
-                    hasCompletedThemeOnboarding = prefs.hasCompletedThemeOnboarding
-                )
+                _liveStatus.update { cur ->
+                    cur.copy(
+                        trackingEnabled = prefs.trackingEnabled,
+                        floatingCounterEnabled = prefs.floatingCounterEnabled,
+                        counterMode = prefs.counterMode,
+                        counterSize = prefs.counterSize,
+                        overlayTheme = prefs.overlayTheme,
+                        milestonesEnabled = prefs.milestonesEnabled,
+                        overlayHapticsEnabled = prefs.overlayHapticsEnabled,
+                        pillX = prefs.pillX,
+                        pillY = prefs.pillY,
+                        pillMinimized = prefs.pillMinimized,
+                        pillOpacityPercent = prefs.pillOpacityPercent,
+                        profileOnboardingCompleted = prefs.profileOnboardingCompleted,
+                        localOnlyMode = prefs.localOnlyMode,
+                        excludeUsernamesOnShare = prefs.excludeUsernamesOnShare,
+                        cloudBackupConfigured = (prefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL }.startsWith("https://") &&
+                            prefs.supabaseAnonKey.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_ANON_KEY }.isNotBlank()),
+                        userDisplayName = prefs.userDisplayName,
+                        googleAuthSignedIn = prefs.supabaseAccessToken.isNotBlank(),
+                        googleOwnerConflict = com.reelwrapped.app.auth.MetaUnifiedLoginManager.hasGoogleAccountOwnershipConflict(
+                            prefs.googleOwnerUserId,
+                            com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(prefs.supabaseAccessToken)
+                        ),
+                        appThemeId = prefs.appThemeId,
+                        themeVariant = prefs.themeVariant,
+                        decorativeAnimationsEnabled = prefs.decorativeAnimationsEnabled,
+                        scrollIslandInheritTheme = prefs.scrollIslandInheritTheme,
+                        scrollIslandCustomThemeId = prefs.scrollIslandCustomThemeId,
+                        wrappedExportInheritTheme = prefs.wrappedExportInheritTheme,
+                        wrappedExportThemeId = prefs.wrappedExportThemeId,
+                        hasCompletedThemeOnboarding = prefs.hasCompletedThemeOnboarding,
+                        hasSeenScrollverseIntro = installIntroStore.hasCompletedForCurrentInstall(
+                            legacyDataStoreCompleted = prefs.hasSeenScrollverseIntro
+                        ),
+                        hasLoadedInitialPrefs = true
+                    )
+                }
                 recomputeServiceStatus()
+                scheduleWidgetRefresh(coalesceMs = 300L)
             }
         }
     }
@@ -470,6 +537,7 @@ class TrackingCoordinator @Inject constructor(
                     )
                 }
                 recomputeServiceStatus()
+                scheduleWidgetRefresh(coalesceMs = 300L)
             }
         }
     }
@@ -502,6 +570,7 @@ class TrackingCoordinator @Inject constructor(
                     )
                 }
                 recomputeServiceStatus()
+                scheduleWidgetRefresh(coalesceMs = 300L)
             }
         }
     }
@@ -525,12 +594,14 @@ class TrackingCoordinator @Inject constructor(
                 if (result.sessionEnded) {
                     finalizeCurrentReelAndSession(now, result.previousReelDurationMs)
                 }
+                scheduleWidgetRefresh(coalesceMs = 300L)
             }
         }
     }
 
     fun onScreenLocked() {
         val now = System.currentTimeMillis()
+        pauseMonotonicInterval()
         val state = _liveStatus.value.trackingState
         if (state == TrackingState.REEL_ACTIVE || state == TrackingState.REELS_INTERRUPTED) {
             scope.launch {
@@ -547,6 +618,18 @@ class TrackingCoordinator @Inject constructor(
                     timestampMs = now
                 )
             )
+        }
+    }
+
+    fun onServiceDisconnected(timestampMs: Long = System.currentTimeMillis()) {
+        setAccessibilityConnected(false)
+        pauseMonotonicInterval()
+        scope.launch {
+            coordinatorMutex.withLock {
+                if (!activeGenerationFinalized || activeSessionId != null || activeReelStartedAtMs > 0L) {
+                    finalizeCurrentReelAndSession(timestampMs, closeMonotonicInterval())
+                }
+            }
         }
     }
 
@@ -630,6 +713,7 @@ class TrackingCoordinator @Inject constructor(
         scope.launch {
             preferences.setAppThemeId(themeId)
             scheduleCloudSyncIfEligible()
+            scheduleWidgetRefresh(coalesceMs = 250L)
         }
     }
 
@@ -637,6 +721,7 @@ class TrackingCoordinator @Inject constructor(
         scope.launch {
             preferences.setThemeVariant(variant)
             scheduleCloudSyncIfEligible()
+            scheduleWidgetRefresh(coalesceMs = 250L)
         }
     }
 
@@ -679,10 +764,20 @@ class TrackingCoordinator @Inject constructor(
         scope.launch { preferences.setThemeOnboardingCompleted(completed) }
     }
 
+    fun setHasSeenScrollverseIntro(seen: Boolean) {
+        if (seen) {
+            installIntroStore.markCompletedForCurrentInstall()
+        } else {
+            installIntroStore.clear()
+        }
+        _liveStatus.update { it.copy(hasSeenScrollverseIntro = seen) }
+    }
+
     fun restoreAppearanceDefaults() {
         scope.launch {
             preferences.restoreAppearanceDefaults()
             scheduleCloudSyncIfEligible()
+            scheduleWidgetRefresh(coalesceMs = 250L)
         }
     }
 
@@ -844,13 +939,10 @@ class TrackingCoordinator @Inject constructor(
         }
     }
 
-    fun setSupabaseConfig(url: String, anonKey: String) {
-        scope.launch {
-            preferences.setSupabaseConfig(url, anonKey)
-            _liveStatus.value = _liveStatus.value.copy(
-                lastVerificationNotice = "Saved WrappiZ Supabase configuration."
-            )
-        }
+    fun setUserDisplayName(name: String) {
+        val clean = name.trim().take(40)
+        _liveStatus.update { it.copy(userDisplayName = clean) }
+        scope.launch { preferences.setUserDisplayName(clean) }
     }
 
     fun signOutGoogleSession() {
@@ -859,7 +951,7 @@ class TrackingCoordinator @Inject constructor(
             _liveStatus.value = _liveStatus.value.copy(
                 googleAuthSignedIn = false,
                 googleOwnerConflict = false,
-                lastVerificationNotice = "Signed out of Google / Supabase cloud session on this device. Local history preserved."
+                lastVerificationNotice = "Signed out on this device. Your local history is preserved."
             )
         }
     }
@@ -870,7 +962,7 @@ class TrackingCoordinator @Inject constructor(
             val url = prefs.supabaseUrl.ifBlank { com.reelwrapped.app.BuildConfig.SUPABASE_URL }
             if (url.isBlank() || !url.startsWith("https://")) {
                 _liveStatus.value = _liveStatus.value.copy(
-                    lastVerificationNotice = "Configure your HTTPS Supabase Project URL in Profile -> WrappiZ Cloud & Auth first."
+                    lastVerificationNotice = "Cloud sign-in is unavailable in this build. Local tracking remains active."
                 )
                 return@launch
             }
@@ -917,7 +1009,7 @@ class TrackingCoordinator @Inject constructor(
                         googleAuthSignedIn = true,
                         googleOwnerConflict = false,
                         localOnlyMode = false,
-                        lastVerificationNotice = "Signed in with Google via Supabase Auth."
+                        lastVerificationNotice = "Signed in with Google. Cloud backup ready."
                     )
                     restoreCloudAppearanceIfNewer()
                     scheduleCloudSyncIfEligible()
@@ -1188,6 +1280,17 @@ class TrackingCoordinator @Inject constructor(
         activeReelTransitionAtMs = 0L
         previousReelCreator = null
         pendingMetadata = ReelMetadataSnapshot()
+        pendingContentType = ContentType.ORGANIC_REEL
+        pendingAdEvidence = emptyList()
+        activeReelCountedAsOrganic = false
+        activeReelReconciledAsAd = false
+        activeReelDbDateIso = null
+        activeAppearanceUuid = null
+        activeAppearanceDbId = null
+        activeGenerationFinalized = true
+        intervalActiveStartMonoMs = null
+        accumulatedActiveMonotonicMs = 0L
+        previousPoison = PoisonSignature()
         stateMachine.resetActiveReelOnAccountSwitch()
         updateSessionTicker(false)
 
@@ -1395,11 +1498,33 @@ class TrackingCoordinator @Inject constructor(
     }
 
     /**
-     * Enqueues signal onto single-threaded Channel so transitions, Room writes,
-     * and counter increments are strictly serialized with zero race conditions.
+     * Enqueues signal onto a bounded single-writer Channel so transitions, Room writes,
+     * and counter increments are strictly serialized with zero race conditions and bounded backpressure.
      */
     fun onAccessibilitySignal(signal: AccessibilitySignal) {
-        signalChannel.trySend(signal)
+        val sent = signalChannel.trySend(signal)
+        if (!sent.isSuccess) {
+            // Bounded backpressure fallback: drop stale content-changed metadata updates first,
+            // never block the Accessibility main thread.
+            if (signal.eventType != AccessibilitySignal.EVENT_WINDOW_CONTENT_CHANGED) {
+                scope.launch { signalChannel.send(signal) }
+            } else {
+                _liveStatus.update { cur ->
+                    cur.copy(
+                        diagnostics = cur.diagnostics.copy(
+                            droppedMetadataEventsCount = cur.diagnostics.droppedMetadataEventsCount + 1
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    internal suspend fun processSignalSynchronouslyForTest(signal: AccessibilitySignal) {
+        startupReady.await()
+        coordinatorMutex.withLock {
+            processSignalSequentially(signal)
+        }
     }
 
     private suspend fun processSignalSequentially(signal: AccessibilitySignal) {
@@ -1476,9 +1601,17 @@ class TrackingCoordinator @Inject constructor(
         val isCandidate = result.screen == InstagramScreen.INSTAGRAM_REELS &&
             (signal.eventType == AccessibilitySignal.EVENT_VIEW_SCROLLED || result.isNewReelTransition)
 
-        val extracted = if (result.screen == InstagramScreen.INSTAGRAM_REELS) {
+        // Strictly exclude comment/DM/profile/share metadata from Reels MetadataExtractor
+        val extracted = if (result.screen == InstagramScreen.INSTAGRAM_REELS &&
+            result.state == TrackingState.REEL_ACTIVE
+        ) {
             MetadataExtractor.extract(signal.rootNode)
         } else null
+
+        val isUnresolvedSignal = isCandidate &&
+            !result.isNewReelTransition &&
+            !result.isRejectedDuplicate &&
+            !result.isRejectedNonReels
 
         val nextDiag = prevDiag.copy(
             instagramInForeground = igInForeground,
@@ -1488,14 +1621,27 @@ class TrackingCoordinator @Inject constructor(
             acceptedTransitionsCount = prevDiag.acceptedTransitionsCount + if (result.isNewReelTransition) 1 else 0,
             rejectedDuplicatesCount = prevDiag.rejectedDuplicatesCount + if (result.isRejectedDuplicate) 1 else 0,
             rejectedNonReelsCount = prevDiag.rejectedNonReelsCount + if (result.isRejectedNonReels) 1 else 0,
+            unresolvedTransitionsCount = prevDiag.unresolvedTransitionsCount + if (isUnresolvedSignal) 1 else 0,
             lastRejectionReason = if (!result.isNewReelTransition && (result.isRejectedDuplicate || result.isRejectedNonReels)) {
                 result.reason
             } else prevDiag.lastRejectionReason,
             recentEventTypes = updatedEvents
         )
 
-        // Emit live elapsed duration while actively watching a Reel (zero double counting)
-        val liveActiveElapsed = if (activeReelStartedAtMs > 0L && result.screen == InstagramScreen.INSTAGRAM_REELS) {
+        // Suspend/resume monotonic dwell timer across interruptions (comments, share sheets, keyboard, non-Reels)
+        when (result.state) {
+            TrackingState.REEL_ACTIVE -> if (!result.isNewReelTransition) resumeMonotonicInterval()
+            TrackingState.REELS_INTERRUPTED,
+            TrackingState.INSTAGRAM_NON_REELS,
+            TrackingState.OUTSIDE_INSTAGRAM,
+            TrackingState.TRACKING_PAUSED -> pauseMonotonicInterval()
+            TrackingState.REELS_CANDIDATE -> Unit
+        }
+
+        val activeMonotonicElapsed = currentMonotonicElapsedMs()
+        val liveActiveElapsed = if (activeMonotonicElapsed > 0L && result.screen == InstagramScreen.INSTAGRAM_REELS) {
+            activeMonotonicElapsed
+        } else if (activeReelStartedAtMs > 0L && result.screen == InstagramScreen.INSTAGRAM_REELS) {
             (signal.timestampMs - activeReelStartedAtMs).coerceAtLeast(0L)
         } else 0L
         val liveSessionElapsed = if (activeSessionStartedAtMs > 0L && result.screen == InstagramScreen.INSTAGRAM_REELS) {
@@ -1551,77 +1697,215 @@ class TrackingCoordinator @Inject constructor(
         )
 
         if (result.isNewReelTransition) {
-            if (!wasFreshEntry && activeReelStartedAtMs > 0L && activeReelStartedAtMs < signal.timestampMs) {
-                previousReelCreator = pendingMetadata.creatorUsername
-                finalizePendingReel(result.previousReelDurationMs, signal.timestampMs)
+            if (!wasFreshEntry && activeReelStartedAtMs > 0L && !activeGenerationFinalized) {
+                val resolvedPrevDwell = closeMonotonicInterval().takeIf { it > 0L }
+                    ?: result.previousReelDurationMs.coerceAtLeast(0L)
+                finalizePendingReel(resolvedPrevDwell, signal.timestampMs.coerceAtLeast(activeReelStartedAtMs))
             }
+
+            // Capture outgoing generation metadata as poison filter, clear ALL transient state, and advance generation.
+            previousPoison = PoisonSignature(
+                generationId = activeTransitionGenerationId,
+                transitionElapsedMs = monotonicClockProvider(),
+                creator = previousReelCreator ?: pendingMetadata.creatorUsername,
+                caption = pendingMetadata.caption,
+                audioTitle = pendingMetadata.audioTitle,
+                hashtags = pendingMetadata.hashtags.toSet()
+            )
+            previousReelCreator = pendingMetadata.creatorUsername
+            pendingMetadata = ReelMetadataSnapshot()
+            activeTransitionGenerationId += 1L
+            activeAppearanceUuid = UUID.randomUUID().toString()
+            activeAppearanceDbId = null
+            activeGenerationFinalized = false
+            startFreshMonotonicInterval()
+
             activeReelStartedAtMs = signal.timestampMs
             activeReelTransitionAtMs = signal.timestampMs
+            pendingContentType = result.contentType
+            pendingAdEvidence = result.adEvidence
 
-            val cleanExtracted = extracted?.let { ext ->
-                if (ext.creatorUsername != null &&
-                    ext.creatorUsername == previousReelCreator &&
-                    (signal.timestampMs - activeReelTransitionAtMs) < 450L
-                ) {
-                    _liveStatus.value = _liveStatus.value.copy(
-                        diagnostics = _liveStatus.value.diagnostics.copy(
-                            rejectedStaleMetadataCount = _liveStatus.value.diagnostics.rejectedStaleMetadataCount + 1
+            val sanitizedTransitionMeta = sanitizeIncomingMetadataForGeneration(
+                extracted = extracted,
+                isTransitionFrame = true,
+                nowMs = signal.timestampMs
+            )
+            pendingMetadata = sanitizedTransitionMeta ?: ReelMetadataSnapshot()
+
+            val today = LocalDate.now().toString()
+            activeReelDbDateIso = today
+            val scopeKey = DailyStatEntity.scopeKey(null, today)
+            val latencyMs = (System.currentTimeMillis() - signal.timestampMs).coerceAtLeast(0L)
+            val completeness = computeMetadataCompleteness(pendingMetadata)
+            val initFingerprint = MetadataFingerprintEngine.buildFingerprint(pendingMetadata)
+            val initSessionId = activeSessionId ?: 0L
+            val appUuid = activeAppearanceUuid!!
+            val genId = activeTransitionGenerationId
+
+            if (result.contentType == ContentType.SPONSORED_AD) {
+                // Sponsored ad detected immediately: NEVER increment organic Reel count (+0)
+                activeReelCountedAsOrganic = false
+                activeReelReconciledAsAd = true
+                authoritativeTodaySponsoredCount += 1
+
+                val insertedAppId = database.withTransaction {
+                    val existingDaily = dailyStatDao.getByScopeKey(scopeKey)
+                        ?: DailyStatEntity(scopeKey = scopeKey, profileId = null, dateIso = today)
+                    dailyStatDao.upsert(
+                        existingDaily.copy(sponsoredCount = existingDaily.sponsoredCount + 1)
+                    )
+                    appearanceDao.insertIdempotent(
+                        ReelAppearanceEntity(
+                            sessionId = initSessionId,
+                            recognizedReelId = 0L,
+                            profileId = null,
+                            appearedAtMs = signal.timestampMs,
+                            visibleDurationMs = 0L,
+                            matchClassification = MatchClassification.UNIDENTIFIED.name,
+                            contentType = ContentType.SPONSORED_AD.name,
+                            appearanceUuid = appUuid,
+                            transitionGenerationId = genId,
+                            monotonicDurationMs = 0L,
+                            dateIso = today,
+                            contentFingerprint = initFingerprint.fingerprintHex,
+                            isFinalized = false,
+                            metadataCompleteness = completeness
                         )
                     )
-                    ext.copy(creatorUsername = null)
-                } else ext
-            }
-            pendingMetadata = cleanExtracted ?: ReelMetadataSnapshot()
+                }
+                if (insertedAppId > 0L) activeAppearanceDbId = insertedAppId
 
-            // Strictly +1 atomic increment on the single authoritative counter
-            authoritativeTodayCount += 1
-            activeSessionReelCount += 1
-
-            val latencyMs = (System.currentTimeMillis() - signal.timestampMs).coerceAtLeast(0L)
-            val summary = "Reel #$authoritativeTodayCount · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Creator unknown"}"
-
-            // Emit immediately to Floating Counter & Dashboard StateFlow
-            _liveStatus.value = _liveStatus.value.copy(
-                todayReelsCount = authoritativeTodayCount,
-                currentSessionReelsCount = activeSessionReelCount,
-                lastDetectedSummary = summary,
-                diagnostics = _liveStatus.value.diagnostics.copy(
-                    lastDetectionToCounterLatencyMs = latencyMs,
-                    lastSuccessfulEventSummary = summary,
-                    lastSuccessfulEventAtMs = signal.timestampMs,
-                    lastMetadataSummary = "creator=${pendingMetadata.creatorUsername ?: "-"}, audio=${pendingMetadata.audioTitle ?: "-"}, tags=${pendingMetadata.hashtags.size}"
-                )
-            )
-
-            // Persist atomically to Room combined scope (never double-counting historical profile rows)
-            val today = LocalDate.now().toString()
-            val scopeKey = DailyStatEntity.scopeKey(null, today)
-            val combinedUnassignedCount = (authoritativeTodayCount - historicalOtherProfilesTodayCount).coerceAtLeast(0)
-            val existingDaily = dailyStatDao.getByScopeKey(scopeKey)
-                ?: DailyStatEntity(scopeKey = scopeKey, profileId = null, dateIso = today)
-            dailyStatDao.upsert(
-                existingDaily.copy(totalTransitions = combinedUnassignedCount)
-            )
-        } else if (extracted != null && result.screen == InstagramScreen.INSTAGRAM_REELS) {
-            val withinStaleWindow = (signal.timestampMs - activeReelTransitionAtMs) < 450L
-            val safeExtracted = if (withinStaleWindow &&
-                extracted.creatorUsername != null &&
-                extracted.creatorUsername == previousReelCreator
-            ) {
+                val summary = "Sponsored ad (excluded from organic)"
                 _liveStatus.value = _liveStatus.value.copy(
+                    todayReelsCount = authoritativeTodayCount,
+                    todaySponsoredCount = authoritativeTodaySponsoredCount,
+                    currentContentType = ContentType.SPONSORED_AD,
+                    currentAdEvidence = result.adEvidence,
+                    currentSessionReelsCount = activeSessionReelCount,
+                    lastDetectedSummary = summary,
                     diagnostics = _liveStatus.value.diagnostics.copy(
-                        rejectedStaleMetadataCount = _liveStatus.value.diagnostics.rejectedStaleMetadataCount + 1
+                        lastDetectionToCounterLatencyMs = latencyMs,
+                        adDetectedCount = _liveStatus.value.diagnostics.adDetectedCount + 1,
+                        lastSuccessfulEventSummary = summary,
+                        lastSuccessfulEventAtMs = signal.timestampMs,
+                        lastMetadataSummary = "gen=$genId adEvidence=${result.adEvidence.joinToString(",")}"
                     )
                 )
-                extracted.copy(creatorUsername = null)
-            } else extracted
-            pendingMetadata = mergeMetadata(pendingMetadata, safeExtracted)
-            _liveStatus.value = _liveStatus.value.copy(
-                lastDetectedSummary = "Reel #$authoritativeTodayCount · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Creator unknown"}",
-                diagnostics = _liveStatus.value.diagnostics.copy(
-                    lastMetadataSummary = "creator=${pendingMetadata.creatorUsername ?: "-"}, audio=${pendingMetadata.audioTitle ?: "-"}, tags=${pendingMetadata.hashtags.size}"
+            } else {
+                // Organic or conservative UNKNOWN Reel: increment organic counter +1 atomically with appearance ledger row
+                activeReelCountedAsOrganic = true
+                activeReelReconciledAsAd = false
+                authoritativeTodayCount += 1
+                activeSessionReelCount += 1
+
+                val combinedUnassignedCount = (authoritativeTodayCount - historicalOtherProfilesTodayCount).coerceAtLeast(0)
+                val insertedAppId = database.withTransaction {
+                    val existingDaily = dailyStatDao.getByScopeKey(scopeKey)
+                        ?: DailyStatEntity(scopeKey = scopeKey, profileId = null, dateIso = today)
+                    dailyStatDao.upsert(
+                        existingDaily.copy(totalTransitions = combinedUnassignedCount)
+                    )
+                    appearanceDao.insertIdempotent(
+                        ReelAppearanceEntity(
+                            sessionId = initSessionId,
+                            recognizedReelId = 0L,
+                            profileId = null,
+                            appearedAtMs = signal.timestampMs,
+                            visibleDurationMs = 0L,
+                            matchClassification = MatchClassification.NEWLY_DETECTED.name,
+                            contentType = result.contentType.name,
+                            appearanceUuid = appUuid,
+                            transitionGenerationId = genId,
+                            monotonicDurationMs = 0L,
+                            dateIso = today,
+                            contentFingerprint = initFingerprint.fingerprintHex,
+                            isFinalized = false,
+                            metadataCompleteness = completeness
+                        )
+                    )
+                }
+                if (insertedAppId > 0L) activeAppearanceDbId = insertedAppId
+
+                val summary = "Reel #$authoritativeTodayCount · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Creator unknown"}"
+                _liveStatus.value = _liveStatus.value.copy(
+                    todayReelsCount = authoritativeTodayCount,
+                    todaySponsoredCount = authoritativeTodaySponsoredCount,
+                    currentContentType = result.contentType,
+                    currentAdEvidence = result.adEvidence,
+                    currentSessionReelsCount = activeSessionReelCount,
+                    lastDetectedSummary = summary,
+                    diagnostics = _liveStatus.value.diagnostics.copy(
+                        lastDetectionToCounterLatencyMs = latencyMs,
+                        lastSuccessfulEventSummary = summary,
+                        lastSuccessfulEventAtMs = signal.timestampMs,
+                        lastMetadataSummary = "gen=$genId creator=${pendingMetadata.creatorUsername ?: "-"}, audio=${pendingMetadata.audioTitle ?: "-"}, tags=${pendingMetadata.hashtags.size}"
+                    )
                 )
-            )
+                scheduleWidgetRefresh()
+            }
+        } else if (result.screen == InstagramScreen.INSTAGRAM_REELS && result.state == TrackingState.REEL_ACTIVE) {
+            // Delayed Sponsored ad label arrived after initial Reel entry -> reconcile atomically and idempotently
+            if (result.contentType == ContentType.SPONSORED_AD && activeReelCountedAsOrganic && !activeReelReconciledAsAd) {
+                activeReelCountedAsOrganic = false
+                activeReelReconciledAsAd = true
+                pendingContentType = ContentType.SPONSORED_AD
+                pendingAdEvidence = result.adEvidence
+
+                authoritativeTodayCount = (authoritativeTodayCount - 1).coerceAtLeast(historicalOtherProfilesTodayCount)
+                activeSessionReelCount = (activeSessionReelCount - 1).coerceAtLeast(0)
+                authoritativeTodaySponsoredCount += 1
+
+                val targetDate = activeReelDbDateIso ?: LocalDate.now().toString()
+                val scopeKey = DailyStatEntity.scopeKey(null, targetDate)
+                val combinedUnassignedCount = (authoritativeTodayCount - historicalOtherProfilesTodayCount).coerceAtLeast(0)
+                val activeAppId = activeAppearanceDbId
+                database.withTransaction {
+                    val existingDaily = dailyStatDao.getByScopeKey(scopeKey)
+                        ?: DailyStatEntity(scopeKey = scopeKey, profileId = null, dateIso = targetDate)
+                    dailyStatDao.upsert(
+                        existingDaily.copy(
+                            totalTransitions = combinedUnassignedCount,
+                            sponsoredCount = existingDaily.sponsoredCount + 1
+                        )
+                    )
+                    if (activeAppId != null && activeAppId > 0L) {
+                        appearanceDao.markAsSponsoredAdById(activeAppId)
+                    }
+                }
+
+                val summary = "Sponsored ad reconciled (organic count restored)"
+                _liveStatus.update { cur ->
+                    cur.copy(
+                        todayReelsCount = authoritativeTodayCount,
+                        todaySponsoredCount = authoritativeTodaySponsoredCount,
+                        currentContentType = ContentType.SPONSORED_AD,
+                        currentAdEvidence = result.adEvidence,
+                        currentSessionReelsCount = activeSessionReelCount,
+                        lastDetectedSummary = summary,
+                        diagnostics = _liveStatus.value.diagnostics.copy(
+                            adDetectedCount = _liveStatus.value.diagnostics.adDetectedCount + 1,
+                            adReconciledCount = _liveStatus.value.diagnostics.adReconciledCount + 1,
+                            lastMetadataSummary = "reconciledAd=${result.adEvidence.joinToString(",")}"
+                        )
+                    )
+                }
+                scheduleWidgetRefresh()
+            } else if (extracted != null && pendingContentType != ContentType.SPONSORED_AD && !activeGenerationFinalized) {
+                val safeExtracted = sanitizeIncomingMetadataForGeneration(
+                    extracted = extracted,
+                    isTransitionFrame = false,
+                    nowMs = signal.timestampMs
+                )
+                if (safeExtracted != null) {
+                    pendingMetadata = mergeGenerationMetadata(pendingMetadata, safeExtracted)
+                    _liveStatus.value = _liveStatus.value.copy(
+                        lastDetectedSummary = "Reel #$authoritativeTodayCount · ${pendingMetadata.creatorUsername?.let { "@$it" } ?: "Creator unknown"}",
+                        diagnostics = _liveStatus.value.diagnostics.copy(
+                            lastMetadataSummary = "gen=$activeTransitionGenerationId creator=${pendingMetadata.creatorUsername ?: "-"}, audio=${pendingMetadata.audioTitle ?: "-"}, tags=${pendingMetadata.hashtags.size}"
+                        )
+                    )
+                }
+            }
         }
 
         if (result.sessionEnded) {
@@ -1641,15 +1925,23 @@ class TrackingCoordinator @Inject constructor(
             val currentSub = com.reelwrapped.app.auth.MetaUnifiedLoginManager.extractJwtSubjectClaim(prefs.supabaseAccessToken).orEmpty()
             preferences.setGoogleOwnerUserId(currentSub)
             authoritativeTodayCount = 0
+            authoritativeTodaySponsoredCount = 0
             authoritativeTodayDurationMs = 0L
             historicalOtherProfilesTodayCount = 0
             historicalOtherProfilesTodayDurationMs = 0L
             activeSessionReelCount = 0
+            activeReelCountedAsOrganic = false
+            activeReelReconciledAsAd = false
+            pendingContentType = ContentType.ORGANIC_REEL
+            pendingAdEvidence = emptyList()
             recentReelsCache.clear()
             updateSessionTicker(false)
             _liveStatus.value = _liveStatus.value.copy(
                 googleOwnerConflict = false,
                 todayReelsCount = 0,
+                todaySponsoredCount = 0,
+                currentContentType = ContentType.ORGANIC_REEL,
+                currentAdEvidence = emptyList(),
                 currentSessionReelsCount = 0,
                 todayDurationMs = 0L,
                 todayGapsCount = 0,
@@ -1659,12 +1951,26 @@ class TrackingCoordinator @Inject constructor(
                     overlayAttachmentStatus = _liveStatus.value.diagnostics.overlayAttachmentStatus
                 )
             )
+            scheduleWidgetRefresh(coalesceMs = 200L)
         }
     }
 
+    private fun scheduleWidgetRefresh(coalesceMs: Long = 2_000L) {
+        val st = _liveStatus.value
+        com.reelwrapped.app.widget.WidgetRefreshCoordinator.scheduleRefresh(
+            context = context,
+            coalesceMs = coalesceMs,
+            isAccessibilityConnected = st.accessibilityConnected,
+            liveStatusOverride = st.serviceStatus
+        )
+    }
+
     private suspend fun finalizeCurrentReelAndSession(nowMs: Long, lastDwellMs: Long) {
-        if (activeReelStartedAtMs > 0L) {
-            finalizePendingReel(lastDwellMs, nowMs)
+        if (!activeGenerationFinalized && activeReelStartedAtMs > 0L) {
+            val resolvedDwell = closeMonotonicInterval().takeIf { it > 0L } ?: lastDwellMs.coerceAtLeast(0L)
+            finalizePendingReel(resolvedDwell, nowMs.coerceAtLeast(activeReelStartedAtMs))
+        } else {
+            pauseMonotonicInterval()
         }
         val sessionId = activeSessionId
         if (sessionId != null) {
@@ -1675,7 +1981,7 @@ class TrackingCoordinator @Inject constructor(
                     attributionStatus = "COMBINED",
                     dataQualityFlag = "VERIFIED_LIVE",
                     startedAtMs = activeSessionStartedAtMs,
-                    endedAtMs = nowMs,
+                    endedAtMs = nowMs.coerceAtLeast(activeSessionStartedAtMs),
                     reelCount = activeSessionReelCount
                 )
             )
@@ -1684,8 +1990,18 @@ class TrackingCoordinator @Inject constructor(
         activeSessionStartedAtMs = 0L
         activeReelStartedAtMs = 0L
         activeReelTransitionAtMs = 0L
+        activeAppearanceUuid = null
+        activeAppearanceDbId = null
+        activeGenerationFinalized = true
+        intervalActiveStartMonoMs = null
+        accumulatedActiveMonotonicMs = 0L
         previousReelCreator = null
         pendingMetadata = ReelMetadataSnapshot()
+        pendingContentType = ContentType.ORGANIC_REEL
+        pendingAdEvidence = emptyList()
+        activeReelCountedAsOrganic = false
+        activeReelReconciledAsAd = false
+        activeReelDbDateIso = null
         updateSessionTicker(false)
         updateClassificationWorker(false)
         _liveStatus.update { cur ->
@@ -1693,6 +2009,7 @@ class TrackingCoordinator @Inject constructor(
             next.copy(serviceStatus = computeServiceStatus(next))
         }
         scheduleCloudSyncIfEligible()
+        scheduleWidgetRefresh()
     }
 
     private fun updateClassificationWorker(active: Boolean) {
@@ -1741,7 +2058,8 @@ class TrackingCoordinator @Inject constructor(
                     metadataCoverage = classified.metadataCoverage,
                     classifierVersion = classified.classifierVersion,
                     classificationSource = classified.source.name,
-                    userCorrected = false
+                    userCorrected = false,
+                    expectedGenerationId = task.expectedGenerationId
                 )
                 val latMs = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(0L)
                 _liveStatus.update { cur ->
@@ -1787,10 +2105,86 @@ class TrackingCoordinator @Inject constructor(
     }
 
     private suspend fun finalizePendingReel(dwellMs: Long, nowMs: Long) {
+        if (activeGenerationFinalized) return
+        activeGenerationFinalized = true
+        val safeDwellMs = dwellMs.coerceAtLeast(0L)
         val snapshot = pendingMetadata
+        val finalContentType = pendingContentType
+        val finalAdEvidence = pendingAdEvidence
+        val genId = activeTransitionGenerationId
+        val appUuid = activeAppearanceUuid ?: UUID.randomUUID().toString()
+        val existingAppDbId = activeAppearanceDbId
+        val completeness = computeMetadataCompleteness(snapshot)
+        val today = activeReelDbDateIso ?: LocalDate.now().toString()
+        val scopeKey = DailyStatEntity.scopeKey(null, today)
+
+        if (finalContentType == ContentType.SPONSORED_AD) {
+            val fingerprint = MetadataFingerprintEngine.buildFingerprint(snapshot)
+            database.withTransaction {
+                val daily = dailyStatDao.getByScopeKey(scopeKey)
+                    ?: DailyStatEntity(scopeKey = scopeKey, profileId = null, dateIso = today)
+                val adReelId = insertNewReel(
+                    fingerprintHex = fingerprint.fingerprintHex,
+                    primaryGenre = "UNKNOWN",
+                    secondaryGenres = "",
+                    confidence = 0f,
+                    metadataCoverage = snapshot.metadataCoverage,
+                    classifierVersion = GenreClassifier.CLASSIFIER_VERSION,
+                    classificationSource = ClassificationSource.INSUFFICIENT_METADATA.name,
+                    audioLabel = null,
+                    dwellMs = safeDwellMs,
+                    nowMs = nowMs,
+                    classification = MatchClassification.UNIDENTIFIED,
+                    contentType = ContentType.SPONSORED_AD,
+                    adEvidenceCsv = finalAdEvidence.joinToString(","),
+                    isAdUncertain = false,
+                    generationId = genId,
+                    completeness = completeness
+                )
+                dailyStatDao.upsert(
+                    daily.copy(
+                        sponsoredDurationMs = daily.sponsoredDurationMs + safeDwellMs
+                    )
+                )
+                if (existingAppDbId != null && existingAppDbId > 0L) {
+                    appearanceDao.finalizeById(
+                        appearanceId = existingAppDbId,
+                        recognizedReelId = adReelId,
+                        fingerprint = fingerprint.fingerprintHex,
+                        durationMs = safeDwellMs,
+                        monotonicDurationMs = safeDwellMs,
+                        matchClassification = MatchClassification.UNIDENTIFIED.name,
+                        contentType = ContentType.SPONSORED_AD.name,
+                        completeness = completeness
+                    )
+                } else {
+                    appearanceDao.insertIdempotent(
+                        ReelAppearanceEntity(
+                            sessionId = activeSessionId ?: 0L,
+                            recognizedReelId = adReelId,
+                            profileId = null,
+                            appearedAtMs = activeReelStartedAtMs,
+                            visibleDurationMs = safeDwellMs,
+                            matchClassification = MatchClassification.UNIDENTIFIED.name,
+                            contentType = ContentType.SPONSORED_AD.name,
+                            appearanceUuid = appUuid,
+                            transitionGenerationId = genId,
+                            monotonicDurationMs = safeDwellMs,
+                            dateIso = today,
+                            contentFingerprint = fingerprint.fingerprintHex,
+                            isFinalized = true,
+                            metadataCompleteness = completeness
+                        )
+                    )
+                }
+            }
+            return
+        }
+
         val fingerprint = MetadataFingerprintEngine.buildFingerprint(snapshot)
-        val history = recentReelsCache.ifEmpty {
-            reelDao.getRecentReels().also { recentReelsCache = it.toMutableList() }
+        val history = recentReelsCache.filter { it.contentType != "SPONSORED_AD" }.ifEmpty {
+            reelDao.getRecentReels().filter { it.contentType != "SPONSORED_AD" }
+                .also { recentReelsCache = it.toMutableList() }
         }
         val match = MetadataFingerprintEngine.matchAgainstHistory(fingerprint, snapshot, history)
         val cachedCreatorHist = snapshot.creatorUsername?.lowercase()?.let { creatorHistoryCache[it] }.orEmpty()
@@ -1812,7 +2206,8 @@ class TrackingCoordinator @Inject constructor(
                     captionSuccessCount = curDiag.captionSuccessCount + if (hasCaption) 1 else 0,
                     audioSuccessCount = curDiag.audioSuccessCount + if (hasAudio) 1 else 0,
                     classifiedSuccessCount = curDiag.classifiedSuccessCount + if (hasGenre) 1 else 0,
-                    unknownMetadataCount = curDiag.unknownMetadataCount + if (!hasCreator && !hasCaption && !hasAudio) 1 else 0
+                    unknownMetadataCount = curDiag.unknownMetadataCount + if (!hasCreator && !hasCaption && !hasAudio) 1 else 0,
+                    distinctFingerprintsCount = (recentReelsCache.map { it.contentFingerprint } + fingerprint.fingerprintHex).distinct().size
                 )
             )
         }
@@ -1822,12 +2217,11 @@ class TrackingCoordinator @Inject constructor(
             snapshot.audioArtist
         ).joinToString(" · ").ifBlank { null }
 
-        val today = LocalDate.now().toString()
-        val scopeKey = DailyStatEntity.scopeKey(null, today)
-        authoritativeTodayDurationMs += dwellMs
+        authoritativeTodayDurationMs += safeDwellMs
         _liveStatus.update { it.copy(todayDurationMs = authoritativeTodayDurationMs) }
         val combinedUnassignedCount = (authoritativeTodayCount - historicalOtherProfilesTodayCount).coerceAtLeast(0)
         val combinedUnassignedDurationMs = (authoritativeTodayDurationMs - historicalOtherProfilesTodayDurationMs).coerceAtLeast(0L)
+        val uncertainAddDuration = if (finalContentType == ContentType.UNKNOWN) safeDwellMs else 0L
 
         var insertedOrUpdatedReelId = 0L
         var needsAsyncCreatorRefinement = false
@@ -1844,7 +2238,7 @@ class TrackingCoordinator @Inject constructor(
                 if (existing != null) {
                     val updated = existing.copy(
                         appearanceCount = existing.appearanceCount + 1,
-                        totalVisibleDurationMs = existing.totalVisibleDurationMs + dwellMs,
+                        totalVisibleDurationMs = existing.totalVisibleDurationMs + safeDwellMs,
                         lastSeenMs = nowMs,
                         matchClassification = match.classification.name
                     )
@@ -1854,17 +2248,22 @@ class TrackingCoordinator @Inject constructor(
                     reelId = existing.id
                 } else {
                     reelId = insertNewReel(
-                        fingerprint.fingerprintHex,
-                        primaryGenre,
-                        secondaryGenres,
-                        topConfidence,
-                        quickClass.metadataCoverage,
-                        quickClass.classifierVersion,
-                        quickClass.source.name,
-                        audioLabel,
-                        dwellMs,
-                        nowMs,
-                        match.classification
+                        fingerprintHex = fingerprint.fingerprintHex,
+                        primaryGenre = primaryGenre,
+                        secondaryGenres = secondaryGenres,
+                        confidence = topConfidence,
+                        metadataCoverage = quickClass.metadataCoverage,
+                        classifierVersion = quickClass.classifierVersion,
+                        classificationSource = quickClass.source.name,
+                        audioLabel = audioLabel,
+                        dwellMs = safeDwellMs,
+                        nowMs = nowMs,
+                        classification = match.classification,
+                        contentType = finalContentType,
+                        adEvidenceCsv = finalAdEvidence.joinToString(","),
+                        isAdUncertain = finalContentType == ContentType.UNKNOWN,
+                        generationId = genId,
+                        completeness = completeness
                     )
                     needsAsyncCreatorRefinement = hasCreator && !hasGenre && _liveStatus.value.serviceStatus == TrackingServiceStatus.RUNNING
                 }
@@ -1873,50 +2272,77 @@ class TrackingCoordinator @Inject constructor(
                         totalTransitions = combinedUnassignedCount,
                         recognizedVideos = daily.recognizedVideos + 1,
                         repeatedAppearances = daily.repeatedAppearances + 1,
-                        totalDurationMs = combinedUnassignedDurationMs
+                        totalDurationMs = combinedUnassignedDurationMs,
+                        unclassifiedDurationMs = daily.unclassifiedDurationMs + uncertainAddDuration
                     )
                 )
             } else {
                 reelId = insertNewReel(
-                    fingerprint.fingerprintHex,
-                    primaryGenre,
-                    secondaryGenres,
-                    topConfidence,
-                    quickClass.metadataCoverage,
-                    quickClass.classifierVersion,
-                    quickClass.source.name,
-                    audioLabel,
-                    dwellMs,
-                    nowMs,
-                    match.classification
+                    fingerprintHex = fingerprint.fingerprintHex,
+                    primaryGenre = primaryGenre,
+                    secondaryGenres = secondaryGenres,
+                    confidence = topConfidence,
+                    metadataCoverage = quickClass.metadataCoverage,
+                    classifierVersion = quickClass.classifierVersion,
+                    classificationSource = quickClass.source.name,
+                    audioLabel = audioLabel,
+                    dwellMs = safeDwellMs,
+                    nowMs = nowMs,
+                    classification = match.classification,
+                    contentType = finalContentType,
+                    adEvidenceCsv = finalAdEvidence.joinToString(","),
+                    isAdUncertain = finalContentType == ContentType.UNKNOWN,
+                    generationId = genId,
+                    completeness = completeness
                 )
                 needsAsyncCreatorRefinement = hasCreator && !hasGenre && _liveStatus.value.serviceStatus == TrackingServiceStatus.RUNNING
                 dailyStatDao.upsert(
                     daily.copy(
                         totalTransitions = combinedUnassignedCount,
                         recognizedVideos = daily.recognizedVideos + if (fingerprint.hasSufficientSignal) 1 else 0,
-                        totalDurationMs = combinedUnassignedDurationMs
+                        totalDurationMs = combinedUnassignedDurationMs,
+                        unclassifiedDurationMs = daily.unclassifiedDurationMs + uncertainAddDuration
                     )
                 )
             }
             insertedOrUpdatedReelId = reelId
 
-            val sessionId = activeSessionId ?: 0L
-            appearanceDao.insert(
-                ReelAppearanceEntity(
-                    sessionId = sessionId,
+            if (existingAppDbId != null && existingAppDbId > 0L) {
+                appearanceDao.finalizeById(
+                    appearanceId = existingAppDbId,
                     recognizedReelId = reelId,
-                    profileId = null,
-                    appearedAtMs = activeReelStartedAtMs,
-                    visibleDurationMs = dwellMs,
-                    matchClassification = match.classification.name
+                    fingerprint = fingerprint.fingerprintHex,
+                    durationMs = safeDwellMs,
+                    monotonicDurationMs = safeDwellMs,
+                    matchClassification = match.classification.name,
+                    contentType = finalContentType.name,
+                    completeness = completeness
                 )
-            )
+            } else {
+                appearanceDao.insertIdempotent(
+                    ReelAppearanceEntity(
+                        sessionId = activeSessionId ?: 0L,
+                        recognizedReelId = reelId,
+                        profileId = null,
+                        appearedAtMs = activeReelStartedAtMs,
+                        visibleDurationMs = safeDwellMs,
+                        matchClassification = match.classification.name,
+                        contentType = finalContentType.name,
+                        appearanceUuid = appUuid,
+                        transitionGenerationId = genId,
+                        monotonicDurationMs = safeDwellMs,
+                        dateIso = today,
+                        contentFingerprint = fingerprint.fingerprintHex,
+                        isFinalized = true,
+                        metadataCompleteness = completeness
+                    )
+                )
+            }
         }
 
         if (needsAsyncCreatorRefinement && insertedOrUpdatedReelId > 0L) {
             updateClassificationWorker(true)
-            val sendRes = classificationChannel.trySend(ClassificationTask(insertedOrUpdatedReelId, snapshot))
+            val sendRes = classificationChannel.trySend(ClassificationTask(insertedOrUpdatedReelId, genId, snapshot))
             if (!sendRes.isSuccess) {
                 _liveStatus.update { cur ->
                     cur.copy(
@@ -1936,6 +2362,58 @@ class TrackingCoordinator @Inject constructor(
         }
     }
 
+    internal suspend fun reconcilePersistedReelAsAd(
+        reelId: Long,
+        dateIso: String,
+        dwellMs: Long,
+        evidence: List<String>
+    ): Boolean {
+        return coordinatorMutex.withLock {
+            val target = reelDao.getById(reelId) ?: return@withLock false
+            if (target.contentType == ContentType.SPONSORED_AD.name) return@withLock false
+            var changed = false
+            database.withTransaction {
+                val updatedRows = reelDao.markAsSponsoredAd(reelId, evidence.joinToString(","))
+                if (updatedRows > 0) {
+                    changed = true
+                    val scopeKey = DailyStatEntity.scopeKey(target.profileId, dateIso)
+                    val daily = dailyStatDao.getByScopeKey(scopeKey)
+                    if (daily != null) {
+                        dailyStatDao.upsert(
+                            daily.copy(
+                                totalTransitions = (daily.totalTransitions - 1).coerceAtLeast(0),
+                                recognizedVideos = (daily.recognizedVideos - 1).coerceAtLeast(0),
+                                totalDurationMs = (daily.totalDurationMs - dwellMs).coerceAtLeast(0L),
+                                sponsoredCount = daily.sponsoredCount + 1,
+                                sponsoredDurationMs = daily.sponsoredDurationMs + dwellMs
+                            )
+                        )
+                    }
+                }
+            }
+            if (changed) {
+                val today = LocalDate.now().toString()
+                if (dateIso == today) {
+                    authoritativeTodayCount = (authoritativeTodayCount - 1).coerceAtLeast(historicalOtherProfilesTodayCount)
+                    authoritativeTodayDurationMs = (authoritativeTodayDurationMs - dwellMs).coerceAtLeast(historicalOtherProfilesTodayDurationMs)
+                    authoritativeTodaySponsoredCount += 1
+                    _liveStatus.update { cur ->
+                        cur.copy(
+                            todayReelsCount = authoritativeTodayCount,
+                            todaySponsoredCount = authoritativeTodaySponsoredCount,
+                            todayDurationMs = authoritativeTodayDurationMs,
+                            diagnostics = cur.diagnostics.copy(adReconciledCount = cur.diagnostics.adReconciledCount + 1)
+                        )
+                    }
+                }
+                recentReelsCache.removeAll { it.id == reelId }
+                target.creatorUsername?.lowercase()?.let { creatorHistoryCache.remove(it) }
+                scheduleWidgetRefresh()
+            }
+            changed
+        }
+    }
+
     private suspend fun insertNewReel(
         fingerprintHex: String,
         primaryGenre: String,
@@ -1947,7 +2425,12 @@ class TrackingCoordinator @Inject constructor(
         audioLabel: String?,
         dwellMs: Long,
         nowMs: Long,
-        classification: MatchClassification
+        classification: MatchClassification,
+        contentType: ContentType = ContentType.ORGANIC_REEL,
+        adEvidenceCsv: String = "",
+        isAdUncertain: Boolean = false,
+        generationId: Long = 0L,
+        completeness: String = "MINIMAL"
     ): Long {
         val entity = RecognizedReelEntity(
             profileId = null,
@@ -1969,32 +2452,180 @@ class TrackingCoordinator @Inject constructor(
             classifierVersion = classifierVersion,
             classificationSource = classificationSource,
             userCorrected = false,
+            contentType = contentType.name,
+            adEvidenceCsv = adEvidenceCsv,
+            isAdUncertain = isAdUncertain,
+            transitionGenerationId = generationId,
+            metadataCompleteness = completeness,
+            reelDetectionConfidence = _liveStatus.value.screenConfidence,
             appearanceCount = 1,
             totalVisibleDurationMs = dwellMs,
             firstSeenMs = activeReelStartedAtMs.takeIf { it > 0L } ?: nowMs,
             lastSeenMs = nowMs
         )
         val id = reelDao.insert(entity)
-        recentReelsCache.add(0, entity.copy(id = id))
-        if (recentReelsCache.size > 120) {
-            recentReelsCache = recentReelsCache.take(100).toMutableList()
+        if (contentType != ContentType.SPONSORED_AD) {
+            recentReelsCache.add(0, entity.copy(id = id))
+            if (recentReelsCache.size > 120) {
+                recentReelsCache = recentReelsCache.take(100).toMutableList()
+            }
         }
         return id
     }
 
-    private fun mergeMetadata(a: ReelMetadataSnapshot, b: ReelMetadataSnapshot): ReelMetadataSnapshot {
+    private fun startFreshMonotonicInterval() {
+        accumulatedActiveMonotonicMs = 0L
+        intervalActiveStartMonoMs = monotonicClockProvider()
+    }
+
+    private fun pauseMonotonicInterval() {
+        val start = intervalActiveStartMonoMs ?: return
+        val delta = (monotonicClockProvider() - start).coerceAtLeast(0L)
+        accumulatedActiveMonotonicMs += delta
+        intervalActiveStartMonoMs = null
+    }
+
+    private fun resumeMonotonicInterval() {
+        if (activeGenerationFinalized || activeReelStartedAtMs == 0L) return
+        if (intervalActiveStartMonoMs == null) {
+            intervalActiveStartMonoMs = monotonicClockProvider()
+        }
+    }
+
+    private fun currentMonotonicElapsedMs(): Long {
+        val ongoing = intervalActiveStartMonoMs?.let { (monotonicClockProvider() - it).coerceAtLeast(0L) } ?: 0L
+        return accumulatedActiveMonotonicMs + ongoing
+    }
+
+    private fun closeMonotonicInterval(): Long {
+        pauseMonotonicInterval()
+        return accumulatedActiveMonotonicMs.coerceAtLeast(0L)
+    }
+
+    private fun computeMetadataCompleteness(meta: ReelMetadataSnapshot): String {
+        val fieldsPresent = listOf(
+            !meta.creatorUsername.isNullOrBlank(),
+            !meta.caption.isNullOrBlank(),
+            meta.hashtags.isNotEmpty(),
+            !meta.audioTitle.isNullOrBlank()
+        ).count { it }
+        return when {
+            fieldsPresent >= 3 -> "COMPLETE"
+            fieldsPresent == 2 -> "PARTIAL"
+            fieldsPresent == 1 -> "MINIMAL"
+            else -> "EMPTY"
+        }
+    }
+
+    /**
+     * Enforces strict generation isolation against ViewPager2 offscreen residue:
+     * strips carried-over creator, caption, audio, or hashtag sets from the previous Reel
+     * unless accompanied by a verified distinct officialReelId.
+     */
+    private fun sanitizeIncomingMetadataForGeneration(
+        extracted: ReelMetadataSnapshot?,
+        isTransitionFrame: Boolean,
+        @Suppress("UNUSED_PARAMETER") nowMs: Long
+    ): ReelMetadataSnapshot? {
+        if (extracted == null) return null
+        val p = previousPoison
+        if (p.generationId <= 0L) return extracted
+
+        val withinSettleWindow = (monotonicClockProvider() - p.transitionElapsedMs) < 900L || isTransitionFrame
+        if (!withinSettleWindow && p.hasNewDistinctFieldSeen) return extracted
+
+        val hasDistinctCreator = !extracted.creatorUsername.isNullOrBlank() &&
+            !extracted.creatorUsername.equals(p.creator, ignoreCase = true)
+        val hasDistinctCaption = !extracted.caption.isNullOrBlank() &&
+            !extracted.caption.equals(p.caption, ignoreCase = true)
+        val hasDistinctAudio = !extracted.audioTitle.isNullOrBlank() &&
+            !extracted.audioTitle.equals(p.audioTitle, ignoreCase = true)
+
+        if (hasDistinctCreator && hasDistinctCaption) {
+            previousPoison = p.copy(hasNewDistinctFieldSeen = true)
+            return extracted
+        }
+
+        // If transition frame carries exact old creator/caption/audio residue without clear change, drop poisoned fields.
+        var strippedAny = false
+        val cleanCreator = if (extracted.creatorUsername != null &&
+            extracted.creatorUsername.equals(p.creator, ignoreCase = true) &&
+            (!hasDistinctCaption || isTransitionFrame)
+        ) {
+            strippedAny = true
+            null
+        } else extracted.creatorUsername
+
+        val cleanCaption = if (extracted.caption != null &&
+            extracted.caption.equals(p.caption, ignoreCase = true)
+        ) {
+            strippedAny = true
+            null
+        } else extracted.caption
+
+        val cleanAudioTitle = if (extracted.audioTitle != null &&
+            extracted.audioTitle.equals(p.audioTitle, ignoreCase = true) &&
+            !hasDistinctCreator && !hasDistinctCaption
+        ) {
+            strippedAny = true
+            null
+        } else extracted.audioTitle
+
+        val cleanHashtags = if (cleanCaption == null && extracted.hashtags.toSet() == p.hashtags && p.hashtags.isNotEmpty()) {
+            strippedAny = true
+            emptyList()
+        } else extracted.hashtags
+
+        if (strippedAny) {
+            _liveStatus.update { cur ->
+                cur.copy(
+                    diagnostics = cur.diagnostics.copy(
+                        rejectedStaleMetadataCount = cur.diagnostics.rejectedStaleMetadataCount + 1,
+                        staleMetadataStrippedCount = cur.diagnostics.staleMetadataStrippedCount + 1
+                    )
+                )
+            }
+        }
+        if (hasDistinctCreator || hasDistinctCaption || hasDistinctAudio) {
+            previousPoison = p.copy(hasNewDistinctFieldSeen = true)
+        }
+        val clean = extracted.copy(
+            creatorUsername = cleanCreator,
+            caption = cleanCaption,
+            audioTitle = cleanAudioTitle,
+            audioArtist = if (cleanAudioTitle == null) null else extracted.audioArtist,
+            hashtags = cleanHashtags,
+            rawHashtags = if (cleanHashtags.isEmpty()) emptyList() else extracted.rawHashtags
+        )
+        return clean.copy(metadataCoverage = MetadataExtractor.computeCoverage(clean))
+    }
+
+    /**
+     * Merges delayed metadata strictly within ONE generation:
+     * prefers newly settled non-null fields over earlier empty/stub snapshots and
+     * replaces hashtags instead of accumulating stale pre-settle tags.
+     */
+    private fun mergeGenerationMetadata(current: ReelMetadataSnapshot, settled: ReelMetadataSnapshot): ReelMetadataSnapshot {
         val merged = ReelMetadataSnapshot(
-            creatorUsername = a.creatorUsername ?: b.creatorUsername,
-            caption = a.caption ?: b.caption,
-            hashtags = (a.hashtags + b.hashtags).distinct(),
-            audioTitle = a.audioTitle ?: b.audioTitle,
-            audioArtist = a.audioArtist ?: b.audioArtist,
-            isOriginalAudio = a.isOriginalAudio || b.isOriginalAudio,
-            accessibleDescriptions = (a.accessibleDescriptions + b.accessibleDescriptions).distinct().take(8),
-            officialReelId = a.officialReelId ?: b.officialReelId,
-            officialReelUrl = a.officialReelUrl ?: b.officialReelUrl,
-            detectedLanguage = if (a.detectedLanguage != "UNKNOWN") a.detectedLanguage else b.detectedLanguage,
-            rawHashtags = (a.rawHashtags + b.rawHashtags).distinct()
+            creatorUsername = settled.creatorUsername ?: current.creatorUsername,
+            caption = if (!settled.caption.isNullOrBlank() && (current.caption.isNullOrBlank() || settled.caption.length >= current.caption.length)) {
+                settled.caption
+            } else {
+                current.caption
+            },
+            hashtags = if (settled.hashtags.isNotEmpty()) settled.hashtags else current.hashtags,
+            audioTitle = settled.audioTitle ?: current.audioTitle,
+            audioArtist = if (settled.audioTitle != null) settled.audioArtist else current.audioArtist,
+            isOriginalAudio = settled.isOriginalAudio || current.isOriginalAudio,
+            accessibleDescriptions = if (settled.accessibleDescriptions.isNotEmpty()) {
+                settled.accessibleDescriptions.distinct().take(8)
+            } else {
+                current.accessibleDescriptions
+            },
+            officialReelId = settled.officialReelId ?: current.officialReelId,
+            officialReelUrl = settled.officialReelUrl ?: current.officialReelUrl,
+            detectedLanguage = if (settled.detectedLanguage != "UNKNOWN") settled.detectedLanguage else current.detectedLanguage,
+            rawHashtags = if (settled.rawHashtags.isNotEmpty()) settled.rawHashtags else current.rawHashtags
         )
         return merged.copy(metadataCoverage = MetadataExtractor.computeCoverage(merged))
     }
